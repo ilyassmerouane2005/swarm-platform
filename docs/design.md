@@ -70,7 +70,7 @@ These are hypotheses, not predetermined results.
 
 ### 2.1 Nodes (5 VMs distributed across 4 computers)
 
-Hypervisor: **VirtualBox driven by Vagrant**. Each student runs Vagrant on their own computer and creates only the VM(s) assigned to them. The shared repository contains one reproducible Vagrant configuration that selects the local VM set through a variable such as `NODE_SET`. Image: Ubuntu 24.04 LTS (x86_64). Multipass or VMware are acceptable alternatives if the provisioning and VM power-control helpers are adapted.
+Hypervisor: **VirtualBox**, with the VMs **created manually**. Each student creates only the VM(s) assigned to them on their own computer, following the sizes and disks in the table below and the manual steps in `docs/runbook.md`. Image: Ubuntu 24.04 LTS (x86_64). VMware or another hypervisor is acceptable if the VM power-control helpers are adapted. *Design change: the original plan used a Vagrant configuration (`infra/Vagrantfile`) to create the VMs reproducibly; it was dropped because the VMs were created by hand. The VM specifications are therefore documented in this section and in the runbook instead of being scripted.*
 
 **Cluster network: Tailscale installed inside every VM.** The five VMs join one team Tailscale tailnet. Each VM receives its own stable Tailscale IPv4 address, recorded in `nodes.env` after enrollment. Swarm control traffic, Swarm node discovery, Swarm overlay data-path traffic, GlusterFS traffic, SSH administration and internal service access use these Tailscale addresses. Do not use VirtualBox host-only addresses, NAT addresses, or the students' changing home-LAN addresses as cluster addresses.
 
@@ -218,12 +218,12 @@ Each VM runs `ufw` with default deny. Tailscale provides the private network pat
 
 ## 5. Security, Secrets and Backups
 
-- SSH keys only (the default Vagrant key is replaced by the team's keys at first boot), root login disabled, SSH and management access restricted to authorised tailnet devices, `chrony` on all nodes (clock drift breaks Raft and TLS). Tailscale ACLs and `ufw` rules must follow least privilege.
-- **Never suspend, pause or snapshot-restore running VMs, and avoid host sleep** while the cluster is up: clock jumps break Raft and TLS. If it happens, run `chronyc makestep` on every node. Use `vagrant halt` / `vagrant up` for clean stops.
+- SSH keys only (password login disabled, and only the team's public keys installed on each VM), root login disabled, SSH and management access restricted to authorised tailnet devices, `chrony` on all nodes (clock drift breaks Raft and TLS). Tailscale ACLs and `ufw` rules must follow least privilege.
+- **Never suspend, pause or snapshot-restore running VMs, and avoid host sleep** while the cluster is up: clock jumps break Raft and TLS. If it happens, run `chronyc makestep` on every node. Stop VMs cleanly with a guest shutdown (`sudo poweroff`) or the hypervisor's ACPI shutdown, never by pausing or saving state.
 - `.env` and `secrets/` are git-ignored; the repo holds only `.env.example`. Application secrets use Docker secrets.
 - **Backups (one script):** Swarm state (`/var/lib/docker/swarm` on one manager), Harbor (PostgreSQL dump + data directory + config) and the Gluster data (archived from the mount), copied to a designated team backup computer or external storage outside the VMs (for example, over SSH/SCP via Tailscale), so losing one VM does not destroy the backup. Prometheus configuration is in git, so its data is not backed up.
 - Backups count only after the **restore test of Harbor** (H6); Swarm and Gluster restore steps are documented but not executed if time is short.
-- VM creation and local disks are **scripted** by `infra/Vagrantfile`; Tailscale enrolment, name resolution and SSH setup are documented in `docs/runbook.md` and automated where safe. The manual steps (installing VirtualBox/Vagrant/Tailscale, enabling virtualization, enrolling each VM and adding SSH keys) are documented. Scripts 01–06 start only after all 5 VMs are reachable over the tailnet.
+- VM creation and local disks are **manual** and documented in `docs/runbook.md` (sizes from section 2.1, Ubuntu 24.04 installation, the second data disk on the three managers, the NAT adapter); Tailscale enrolment, name resolution and SSH setup are documented there too and automated where safe (`00_hosts.sh`, `01_prepare.sh`). The manual steps (installing VirtualBox and Tailscale, enabling virtualization, creating each VM and its data disk, enrolling each VM and adding SSH keys) are documented. Scripts 01–06 start only after all 5 VMs are reachable over the tailnet.
 
 ---
 
@@ -266,12 +266,9 @@ Run one at a time with the load running. Return to healthy (`tests/check.sh clus
 ```
 swarm-platform/
 ├── README.md                  # Goal, diagram, quick start, how to run checks
-├── .gitignore                 # .env, secrets/, backups/, *.key, *.pem, .vagrant/
+├── .gitignore                 # .env, secrets/, backups/, *.key, *.pem
 ├── .env.example               # DOMAIN=lab.local, pinned versions, Harbor password placeholder
 ├── nodes.env                  # Hostname, Tailscale IP, role, owner, VM name, HYPERVISOR
-│
-├── infra/
-│   └── Vagrantfile            # Creates only NODE_SET VMs on the current student computer; NAT + Tailscale in guests
 │
 ├── scripts/                   # Numbered = run in order; each idempotent
 │   ├── lib.sh                 # Logging, Tailscale-IP SSH helper, nodes.env loader, idempotency and owner-aware VM helpers
@@ -311,7 +308,7 @@ swarm-platform/
 
 | Stage | PDF step | Main files | Done when |
 -------|----------|------------|-----------|
- **0–1** Install VirtualBox + Vagrant on four computers, create each owner's VM set, enroll VMs in Tailscale, configure name resolution and prepare nodes | 1–2 | `docs/runbook.md`, `.env.example`, `nodes.env`, `infra/Vagrantfile`, `lib.sh`, `00_hosts.sh`, `01_prepare.sh` | Each owner can start their VM set; all five VMs are reachable by Tailscale IP; `check.sh preflight` passes across the tailnet |
+ **0–1** Install VirtualBox on four computers, create each owner's VM(s) manually (see runbook), enroll VMs in Tailscale, configure name resolution and prepare nodes | 1–2 | `docs/runbook.md`, `.env.example`, `nodes.env`, `lib.sh`, `00_hosts.sh`, `01_prepare.sh` | Each owner can start their VM(s); all five VMs are reachable by Tailscale IP; `check.sh preflight` passes across the tailnet |
  **2–3** GlusterFS and Swarm | 3–4 | `02_gluster.sh`, `03_swarm.sh` | `check.sh cluster` and `check.sh gluster` green |
  **4** Harbor with TLS, project, robot, pull test | 5 | `04_harbor.sh`, `config/harbor.yml.tpl` | `check.sh harbor` green |
  **5** Prometheus, Alertmanager, Coroot, agents | 6 | `stacks/observability.yml`, `stacks/coroot.yml`, `config/*`, `05_observability.sh` | `check.sh metrics` and `check.sh coroot` green |
