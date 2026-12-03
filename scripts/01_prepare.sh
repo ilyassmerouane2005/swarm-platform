@@ -5,6 +5,12 @@
 # and checks the data disk (managers only), Tailscale and eBPF support.
 # Safe to run again: every step checks before it changes anything.
 #
+# Usage:
+#   bash scripts/01_prepare.sh --local   run ON a VM: prepares only this machine
+#                                        (its hostname must be manager-01, worker-02, ...)
+#   bash scripts/01_prepare.sh           run from an admin machine: prepares every
+#                                        ready VM over SSH
+#
 # How it works: the commands that must run ON the VM are written into a small
 # file (REMOTE_SCRIPT). For each VM we copy that file there and run it with sudo.
 
@@ -72,17 +78,25 @@ done
 ufw --force enable > /dev/null
 
 # 6) SSH hardening: no root login, no passwords (keys only)
-# File name starts with 00 so it is read before the cloud-init file.
-cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'SSH'
+# Only done if the login user already has an SSH key installed, otherwise
+# turning passwords off would lock you out of the VM.
+login_user="${SUDO_USER:-}"
+login_home="$(getent passwd "$login_user" 2>/dev/null | cut -d: -f6 || true)"
+if [ -n "$login_home" ] && [ -s "$login_home/.ssh/authorized_keys" ]; then
+  # File name starts with 00 so it is read before the cloud-init file.
+  cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'SSH'
 PermitRootLogin no
 PasswordAuthentication no
 SSH
-if sshd -t; then
-  say "hardening ssh"
-  systemctl reload ssh
+  if sshd -t; then
+    say "hardening ssh"
+    systemctl reload ssh
+  else
+    rm -f /etc/ssh/sshd_config.d/00-hardening.conf
+    echo "   ! sshd config test failed, hardening removed"
+  fi
 else
-  rm -f /etc/ssh/sshd_config.d/00-hardening.conf
-  echo "   ! sshd config test failed, hardening removed"
+  echo "   ! SKIPPED ssh hardening: no key in ~/.ssh/authorized_keys for '$login_user' (add your key, then run again)"
 fi
 
 # ---------- Checks (they only warn, they never stop the script) ----------
@@ -108,7 +122,20 @@ else echo "   WARN /sys/kernel/btf/vmlinux missing (eBPF may not work)"; fi
 echo "   kernel: $(uname -r)"
 REMOTE
 
-# ---------- Step 2: run it on every VM that is ready ----------
+# ---------- Local mode: run it on THIS machine and stop ----------
+if [ "${1:-}" = "--local" ]; then
+  me="$(hostname)"
+  case " $ALL_NODES " in
+    *" $me "*) ;;
+    *) die "this machine is called '$me', expected one of: $ALL_NODES (rename it: sudo hostnamectl set-hostname manager-01)" ;;
+  esac
+  log "Preparing this machine ($me)"
+  sudo bash "$REMOTE_SCRIPT" "${me%%-*}"
+  log "Finished. Read the Checks above and look for WARN lines."
+  exit 0
+fi
+
+# ---------- Step 2: run it on every VM that is ready (over SSH) ----------
 for name in $ALL_NODES; do
   if ! node_ready "$name"; then
     warn "skipping $name (no real IP yet)"

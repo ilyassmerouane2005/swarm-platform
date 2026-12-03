@@ -21,9 +21,6 @@ fi
 # The 5 machines of the project
 ALL_NODES="manager-01 manager-02 manager-03 worker-01 worker-02"
 
-# The username you log in with on the VMs (set it in .env, e.g. SSH_USER=ilyass)
-[ -n "${SSH_USER:-}" ] || { echo "[ERROR] Set SSH_USER in .env (your login name on the VMs)" >&2; exit 1; }
-
 # ---------- Messages ----------
 log()  { echo "[INFO] $*"; }
 warn() { echo "[WARN] $*" >&2; }
@@ -57,8 +54,14 @@ node_ready() {
 }
 
 # ---------- Talking to the VMs (over SSH) ----------
+# SSH_USER is only needed when a script talks to a VM over SSH
+need_ssh_user() {
+  [ -n "${SSH_USER:-}" ] || die "Set SSH_USER in .env (your login name on the VMs)"
+}
+
 # run_on worker-02 "docker ps" -> runs the command on that VM
 run_on() {
+  need_ssh_user
   name="$1"
   shift
   node_ready "$name" || die "$name has no real IP in nodes.env yet"
@@ -68,6 +71,7 @@ run_on() {
 
 # copy_to worker-02 ./file.txt /tmp/file.txt -> sends a file to that VM
 copy_to() {
+  need_ssh_user
   node_ready "$1" || die "$1 has no real IP in nodes.env yet"
   scp -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
       "$2" "$SSH_USER@$(node_ip "$1"):$3"
