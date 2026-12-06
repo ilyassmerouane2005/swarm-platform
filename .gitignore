@@ -1,3 +1,5 @@
-.venv/
+.venv
 secrets.txt
+*.key
+*.pem
 .env
