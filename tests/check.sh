@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# check.sh - verification checks for the platform. One file, one subcommand per stage.
+#
+# Usage (run from the operator machine, which must be in the tailnet):
+#   bash tests/check.sh preflight [--quick]   stage 0-1: are the 5 VMs ready?
+#   bash tests/check.sh cluster | gluster | harbor | metrics | coroot | update   (later stages)
+#   bash tests/check.sh all
+#
+#   VERBOSE=1 bash tests/check.sh preflight   show every pair / port, not just problems
+#   --quick                                   skip the VXLAN overlay test (about 1 minute)
+#
+# Exit code: 0 = green (warnings allowed), 1 = at least one FAIL.
+# Needs: your SSH key on every VM and passwordless sudo on every VM.
+
+source "$(dirname "$0")/../scripts/lib.sh"
+require_file "$NODES_FILE"
+set +e   # a check must keep going after a failure (lib.sh turned errexit on)
+
+VERBOSE="${VERBOSE:-0}"
+WORK="$(mktemp -d /tmp/swarm_check.XXXXXX)"
+
+# ---------- Result helpers ----------
+if [ -t 1 ]; then G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; N=$'\033[0m'; else G=""; R=""; Y=""; N=""; fi
+PASS=0; FAIL=0; WARN=0
+ok()      { echo "  ${G}PASS${N} $*"; PASS=$((PASS + 1)); }
+bad()     { echo "  ${R}FAIL${N} $*"; FAIL=$((FAIL + 1)); }
+wn()      { echo "  ${Y}WARN${N} $*"; WARN=$((WARN + 1)); }
+info()    { echo "       $*"; }
+detail()  { if [ "$VERBOSE" = "1" ]; then echo "       $*"; fi; }
+section() { echo; echo "== $* =="; }
+
+summary() {
+  echo
+  echo "Result: $PASS passed, $WARN warnings, $FAIL failed"
+  if [ "$FAIL" -gt 0 ]; then
+    echo "${R}RED${N}: fix the FAIL lines, then run this check again before starting the next stage."
+    return 1
+  fi
+  if [ "$WARN" -gt 0 ]; then echo "${G}GREEN${N} (read the WARN lines)"; else echo "${G}GREEN${N}"; fi
+  return 0
+}
+
+OVERLAY_ACTIVE=0
+REACH=()
+cleanup() {
+  if [ "$OVERLAY_ACTIVE" = "1" ]; then
+    local n
+    for n in "${REACH[@]}"; do run_on "$n" "sudo -n ip link del pfvx0 2>/dev/null; true" >/dev/null 2>&1; done
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'echo; echo "interrupted"; exit 130' INT TERM
+
+# =====================================================================
+# Scripts that run ON the VMs (sent over SSH, nothing is installed there)
+# =====================================================================
+
+# Facts about one VM. args: name=ip ... (all nodes) -> lines "KEY value"
+cat > "$WORK/facts.sh" << 'EOF'
+#!/usr/bin/env bash
+for kv in "$@"; do
+  n="${kv%%=*}"
+  echo "RESOLVE_$n $(getent hosts "$n" | awk '{print $1; exit}')"
+done
+echo "HOSTNAME $(hostname)"
+echo "EPOCH $(date +%s)"
+if sudo -n true 2>/dev/null; then echo "SUDO yes"; else echo "SUDO no"; fi
+echo "TSIP $(sudo -n tailscale ip -4 2>/dev/null | head -n1)"
+if sudo -n tailscale status > /dev/null 2>&1; then echo "TSUP yes"; else echo "TSUP no"; fi
+echo "TSBOOT $(systemctl is-enabled tailscaled 2>/dev/null)"
+echo "CHRONY $(chronyc tracking 2>/dev/null | awk -F' *: *' '/Leap status/{print $2}')"
+echo "DISKS $(lsblk -dn -o TYPE 2>/dev/null | grep -c '^disk$')"
+if [ -e /sys/kernel/btf/vmlinux ]; then echo "BTF yes"; else echo "BTF no"; fi
+echo "UFW $(sudo -n ufw status 2>/dev/null | head -n1)"
+echo "DOCKER $(docker --version 2>/dev/null | sed -E 's/Docker version ([^,]+),.*/\1/')"
+echo "KERNEL $(uname -r)"
+if command -v python3 > /dev/null; then echo "PYTHON yes"; else echo "PYTHON no"; fi
+EOF
+
+# TCP test from this VM to the others. args: name=ip ... (targets)
+# open = something answers, closed = nobody listens yet but the path is open,
+# blocked = packets dropped (firewall / tailnet ACL), error = other problem.
+cat > "$WORK/tcp.sh" << 'EOF'
+#!/usr/bin/env bash
+PORTS="22 2377 7946 24007 24008 49152 443 9100 9323 8080 9090 9093"
+tmp="$(mktemp -d)"
+probe() {
+  out="$(timeout 3 bash -c "exec 3<>/dev/tcp/$2/$3" 2>&1)"; rc=$?
+  if   [ $rc -eq 0 ];   then s=open
+  elif [ $rc -eq 124 ]; then s=blocked
+  elif echo "$out" | grep -qi 'refused'; then s=closed
+  else s=error; fi
+  echo "TCP $1 $3 $s" > "$tmp/$1.$3"
+}
+for kv in "$@"; do
+  n="${kv%%=*}"; ip="${kv#*=}"
+  for p in $PORTS; do probe "$n" "$ip" "$p" & done
+done
+wait
+cat "$tmp"/* 2>/dev/null
+rm -rf "$tmp"
+EOF
+
+# Path quality from this VM to the others: Tailscale path (direct/relay, latency)
+# and "do not fragment" pings. args: name=ip ... (targets)
+cat > "$WORK/path.sh" << 'EOF'
+#!/usr/bin/env bash
+mtu="$(cat /sys/class/net/tailscale0/mtu 2>/dev/null || echo 1280)"
+full=$((mtu - 28))
+tmp="$(mktemp -d)"
+one() {
+  n="$1"; ip="$2"
+  line="$(sudo -n tailscale ping -c 3 --timeout 3s "$ip" 2>&1 | grep pong | tail -n 1)"
+  if [ -z "$line" ]; then mode=none; ms=-
+  else
+    case "$line" in *DERP*) mode=relay ;; *) mode=direct ;; esac
+    ms="$(echo "$line" | sed -E 's/.* in ([0-9.]+[a-z]+).*/\1/')"
+  fi
+  if ping -c 2 -W 2 -M do -s 1200  "$ip" > /dev/null 2>&1; then a=yes; else a=no; fi
+  if ping -c 2 -W 2 -M do -s "$full" "$ip" > /dev/null 2>&1; then b=yes; else b=no; fi
+  echo "PATH $n $mode $ms $a $b" > "$tmp/$n"
+}
+for kv in "$@"; do one "${kv%%=*}" "${kv#*=}" & done
+wait
+echo "MTU $mtu"
+cat "$tmp"/* 2>/dev/null
+rm -rf "$tmp"
+EOF
+
+# UDP helper (python3): "listen SECONDS" or "send TAG IP..." on UDP 4789 and 7946
+cat > "$WORK/udp.py" << 'EOF'
+import socket, sys, time, select
+PORTS = (4789, 7946)
+if sys.argv[1] == "listen":
+    end = time.time() + float(sys.argv[2])
+    socks = []
+    for p in PORTS:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind(("0.0.0.0", p))
+            socks.append(s)
+        except OSError as e:
+            print("BINDFAIL %d %s" % (p, e), flush=True)
+    print("READY", flush=True)
+    while time.time() < end and socks:
+        r, _, _ = select.select(socks, [], [], 0.5)
+        for s in r:
+            data, _addr = s.recvfrom(4096)
+            print("GOT %d %s" % (s.getsockname()[1], data.decode(errors="replace")), flush=True)
+else:
+    tag = sys.argv[2]
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for _ in range(3):
+        for ip in sys.argv[3:]:
+            for p in PORTS:
+                s.sendto(tag.encode(), (ip, p))
+        time.sleep(0.2)
+EOF
+
+# =====================================================================
+# preflight
+# =====================================================================
+R_UDP="/tmp/swarm_pf_udp.remote.py"
+UOUT="/tmp/swarm_pf_udp.out"
+UPID="/tmp/swarm_pf_udp.pid"
+declare -A F   # facts: F["node.KEY"]=value
+
+pf_nodes() {
+  section "1. Nodes in nodes.env"
+  local n missing=0
+  for n in $ALL_NODES; do
+    if node_ready "$n"; then
+      detail "$n  $(node_ip "$n")  login: $(node_user "$n")  owner: $(node_owner "$n")"
+    else
+      bad "$n has no real Tailscale IP in nodes.env (placeholder or missing)"
+      missing=1
+    fi
+  done
+  if [ "$missing" = "0" ]; then ok "all 5 nodes have a Tailscale IP"; fi
+}
+
+pf_facts() {
+  section "2. Each VM: SSH, sudo, Tailscale, clock, disk, eBPF, firewall, names"
+  local n all_args="" t0 t1 out skew exp name got
+  for n in $ALL_NODES; do
+    if node_ready "$n"; then all_args="$all_args $n=$(node_ip "$n")"; fi
+  done
+  if node_ready manager-01; then all_args="$all_args registry.$DOMAIN=$(node_ip manager-01)"; fi
+
+  for n in $ALL_NODES; do
+    node_ready "$n" || continue
+    echo "-- $n ($(node_user "$n")@$(node_ip "$n"))"
+    t0=$(date +%s)
+    if ! out="$(run_on "$n" "bash -s --$all_args" < "$WORK/facts.sh" 2> "$WORK/err.$n")"; then
+      bad "$n: cannot run commands over SSH: $(head -n1 "$WORK/err.$n")"
+      info "check: Tailscale up on $n? your SSH key in its ~/.ssh/authorized_keys? right user in nodes.env/.env?"
+      continue
+    fi
+    t1=$(date +%s)
+    REACH+=("$n")
+    local key val
+    while read -r key val; do
+      if [ -n "$key" ]; then F["$n.$key"]="$val"; fi
+    done <<< "$out"
+    ok "$n: SSH works"
+
+    if [ "${F[$n.SUDO]:-no}" = "yes" ]; then ok "$n: passwordless sudo"
+    else bad "$n: sudo asks for a password (run: echo \"\$USER ALL=(ALL) NOPASSWD:ALL\" | sudo tee /etc/sudoers.d/90-\$USER)"; fi
+
+    if [ "${F[$n.HOSTNAME]:-}" = "$n" ]; then ok "$n: hostname is correct"
+    else bad "$n: hostname is '${F[$n.HOSTNAME]:-?}' (sudo hostnamectl set-hostname $n)"; fi
+
+    if [ "${F[$n.TSUP]:-no}" = "yes" ]; then ok "$n: Tailscale connected"
+    else bad "$n: Tailscale is not connected"; fi
+    if [ "${F[$n.TSIP]:-}" = "$(node_ip "$n")" ]; then ok "$n: Tailscale IP matches nodes.env"
+    else bad "$n: Tailscale IP is '${F[$n.TSIP]:-?}', nodes.env says '$(node_ip "$n")'"; fi
+    if [ "${F[$n.TSBOOT]:-}" = "enabled" ]; then ok "$n: tailscaled starts at boot"
+    else wn "$n: tailscaled is not enabled at boot (sudo systemctl enable --now tailscaled)"; fi
+
+    if [ "${F[$n.CHRONY]:-}" = "Normal" ]; then ok "$n: clock synchronised (chrony)"
+    else bad "$n: chrony is not synchronised (state: '${F[$n.CHRONY]:-none}'): wait a minute or run 01_prepare.sh"; fi
+    skew=$(( ${F[$n.EPOCH]:-0} - (t0 + t1) / 2 ))
+    if [ "$skew" -lt 0 ]; then skew=$(( -skew )); fi
+    if [ "$skew" -le 5 ]; then detail "$n: clock differs from this machine by ${skew}s"
+    else wn "$n: clock differs from this machine by ${skew}s (check chrony on both)"; fi
+
+    case "$n" in
+      manager-*)
+        if [ "${F[$n.DISKS]:-0}" -ge 2 ]; then ok "$n: second disk present (Gluster brick)"
+        else bad "$n: no second disk (needed for the Gluster brick)"; fi ;;
+    esac
+
+    if [ "${F[$n.BTF]:-no}" = "yes" ]; then ok "$n: eBPF prerequisite (BTF) present"
+    else wn "$n: /sys/kernel/btf/vmlinux missing: Coroot may not work"; fi
+
+    if [ "${F[$n.UFW]:-}" = "Status: active" ]; then ok "$n: ufw active"
+    else bad "$n: ufw is not active (run 01_prepare.sh)"; fi
+
+    if [ -n "${F[$n.DOCKER]:-}" ]; then ok "$n: Docker ${F[$n.DOCKER]} installed"
+    else bad "$n: Docker not installed (run 01_prepare.sh)"; fi
+
+    local wrong=""
+    for name in $ALL_NODES "registry.$DOMAIN"; do
+      if [ "$name" = "registry.$DOMAIN" ]; then exp="$(node_ip manager-01)"; else exp="$(node_ip "$name")"; fi
+      got="${F[$n.RESOLVE_$name]:-}"
+      if [ "$got" = "$exp" ]; then detail "$n: $name -> $got"
+      else wrong="$wrong $name(${got:-nothing})"; fi
+    done
+    if [ -z "$wrong" ]; then ok "$n: all 5 names and registry.$DOMAIN resolve to the Tailscale IPs"
+    else bad "$n: wrong name resolution:$wrong -> run 'bash scripts/00_hosts.sh --local' on $n"; fi
+  done
+
+  # same Docker version everywhere?
+  local versions
+  versions="$(for n in "${REACH[@]}"; do echo "${F[$n.DOCKER]:-}"; done | sort -u | grep -v '^$' | tr '\n' ' ')"
+  if [ "$(echo "$versions" | wc -w)" -gt 1 ]; then wn "different Docker versions on the nodes: $versions(set DOCKER_VERSION in .env later)"; fi
+}
+
+pf_tcp() {
+  section "3. TCP ports between all pairs (12 ports each)"
+  local src dst args out tag port st total=12 bad_pairs=0 key
+  declare -A BLOCKED
+  for src in "${REACH[@]}"; do
+    args=""
+    for dst in "${REACH[@]}"; do
+      if [ "$dst" != "$src" ]; then args="$args $dst=$(node_ip "$dst")"; fi
+    done
+    if ! out="$(run_on "$src" "bash -s --$args" < "$WORK/tcp.sh" 2>/dev/null)"; then
+      bad "$src: could not run the port test"; continue
+    fi
+    while read -r tag dst port st; do
+      if [ "$tag" != "TCP" ]; then continue; fi
+      case "$st" in
+        open|closed) ;;
+        *) BLOCKED["$src>$dst"]="${BLOCKED["$src>$dst"]:-}$port($st) " ;;
+      esac
+    done <<< "$out"
+  done
+  for key in "${!BLOCKED[@]}"; do
+    if [ "$(echo "${BLOCKED[$key]}" | wc -w)" -ge "$total" ]; then
+      bad "${key/>/ -> }: ALL $total ports blocked (Tailscale down on one side? tailnet ACL? ufw not on tailscale0?)"
+    else
+      bad "${key/>/ -> }: ports not reachable: ${BLOCKED[$key]}"
+    fi
+    bad_pairs=$((bad_pairs + 1))
+  done
+  if [ "$bad_pairs" -eq 0 ]; then
+    ok "every node reaches every other node on all $total TCP ports"
+    detail "(a port with nobody listening yet is fine: only a blocked path is a failure)"
+  else
+    info "blocked = firewall or Tailscale ACL drops it. Check 'sudo ufw status' and the tailnet ACLs."
+  fi
+}
+
+pf_udp() {
+  section "4. UDP 4789 (VXLAN) and 7946 (Swarm discovery) between all pairs"
+  local n dst src out ips lines port failed=0 skipped=0
+  for n in "${REACH[@]}"; do
+    if [ "${F[$n.PYTHON]:-no}" != "yes" ]; then bad "$n: python3 missing: cannot run the UDP test"; return; fi
+    if ! copy_to "$n" "$WORK/udp.py" "$R_UDP"; then bad "$n: could not copy the UDP helper"; return; fi
+  done
+  declare -A LSTN
+  for dst in "${REACH[@]}"; do
+    LSTN[$dst]="$(run_on "$dst" "rm -f $UOUT; setsid nohup python3 $R_UDP listen 25 > $UOUT 2>&1 < /dev/null & echo \$! > $UPID; for i in \$(seq 1 25); do grep -q READY $UOUT 2>/dev/null && break; sleep 0.2; done; cat $UOUT" 2>&1)"
+    if grep -q BINDFAIL <<< "${LSTN[$dst]}"; then
+      wn "$dst: UDP 4789/7946 already in use (Swarm running?): UDP test skipped for this node"
+      skipped=1
+    fi
+  done
+  for src in "${REACH[@]}"; do
+    ips=""
+    for dst in "${REACH[@]}"; do
+      if [ "$dst" != "$src" ]; then ips="$ips $(node_ip "$dst")"; fi
+    done
+    run_on "$src" "python3 $R_UDP send $src$ips" > /dev/null 2>&1
+  done
+  sleep 1
+  for dst in "${REACH[@]}"; do
+    out="$(run_on "$dst" "cat $UOUT; kill \$(cat $UPID) 2>/dev/null; true" 2>&1)"
+    if grep -q BINDFAIL <<< "${LSTN[$dst]}"; then continue; fi
+    for src in "${REACH[@]}"; do
+      if [ "$src" = "$dst" ]; then continue; fi
+      for port in 4789 7946; do
+        if ! grep -qx "GOT $port $src" <<< "$out"; then
+          bad "$src -> $dst: UDP $port did not arrive (ufw rule on tailscale0? tailnet ACL?)"
+          failed=1
+        fi
+      done
+    done
+  done
+  if [ "$failed" = "0" ] && [ "$skipped" = "0" ]; then ok "UDP 4789 and 7946 arrive between every pair"; fi
+}
+
+pf_path() {
+  section "5. Tailscale path quality and packet size (MTU)"
+  local src dst args out tag mtu mode ms a b p direct=0 relay=0 none=0 pairs=0 problems=0
+  for src in "${REACH[@]}"; do
+    args=""
+    for dst in "${REACH[@]}"; do
+      if [ "$dst" != "$src" ]; then args="$args $dst=$(node_ip "$dst")"; fi
+    done
+    if ! out="$(run_on "$src" "bash -s --$args" < "$WORK/path.sh" 2>/dev/null)"; then
+      bad "$src: could not run the path test"; problems=$((problems + 1)); continue
+    fi
+    mtu=1280
+    while read -r tag dst mode ms a b; do
+      if [ "$tag" = "MTU" ]; then mtu="$dst"; continue; fi
+      if [ "$tag" != "PATH" ]; then continue; fi
+      pairs=$((pairs + 1))
+      p="$src -> $dst"
+      detail "$p: $mode $ms, DF 1200: $a, DF $((mtu - 28)): $b"
+      case "$mode" in
+        direct) direct=$((direct + 1)) ;;
+        relay)  relay=$((relay + 1)); wn "$p goes through a Tailscale relay (DERP, $ms): slower, may hurt Gluster/Swarm" ;;
+        *)      none=$((none + 1)) ;;
+      esac
+      if [ "$a" != "yes" ]; then
+        bad "$p: a 1228-byte packet (do-not-fragment) does not get through: overlay MTU 1200 will fail"
+        problems=$((problems + 1))
+      elif [ "$b" != "yes" ]; then
+        wn "$p: full-size packet (Tailscale MTU $mtu) does not get through"
+      elif [ "$mode" = "none" ]; then
+        wn "$p: packets pass but 'tailscale ping' gave no answer"
+      fi
+    done <<< "$out"
+  done
+  info "paths: $direct direct, $relay via relay, $none without Tailscale answer (of $pairs)"
+  if [ "$pairs" -gt 0 ] && [ "$problems" -eq 0 ]; then ok "packets of 1228 bytes (do-not-fragment) pass on all $pairs paths"; fi
+  info "record these conditions in docs/report.md (Tailscale MTU, direct/relay, latency)"
+}
+
+pf_overlay() {
+  section "6. VXLAN overlay smoke test over Tailscale (MTU 1200, no Swarm needed)"
+  local i j a b ia ib res err n=${#REACH[@]} tested=0 failed=0
+  if [ "$n" -lt 2 ]; then wn "fewer than 2 reachable nodes: overlay test skipped"; return; fi
+  OVERLAY_ACTIVE=1
+  for ((i = 0; i < n; i++)); do
+    for ((j = i + 1; j < n; j++)); do
+      a="${REACH[$i]}"; b="${REACH[$j]}"; ia="$(node_ip "$a")"; ib="$(node_ip "$b")"
+      # B: create its end of a temporary VXLAN tunnel
+      run_on "$b" "sudo -n ip link del pfvx0 2>/dev/null; sudo -n ip link add pfvx0 type vxlan id 4242 local $ib remote $ia dstport 4789 && sudo -n ip addr add 10.77.0.2/30 dev pfvx0 && sudo -n ip link set pfvx0 mtu 1200 up" > "$WORK/vx.$b" 2>&1
+      # A: create its end, ping through the tunnel with a 1172-byte do-not-fragment payload, remove the tunnel
+      res="$(run_on "$a" "sudo -n ip link del pfvx0 2>/dev/null; sudo -n ip link add pfvx0 type vxlan id 4242 local $ia remote $ib dstport 4789 && sudo -n ip addr add 10.77.0.1/30 dev pfvx0 && sudo -n ip link set pfvx0 mtu 1200 up && sleep 1 && ping -c 3 -W 2 -M do -s 1172 10.77.0.2 > /dev/null 2>&1 && echo VX_OK || echo VX_FAIL; sudo -n ip link del pfvx0 2>/dev/null; true" 2>&1)"
+      run_on "$b" "sudo -n ip link del pfvx0 2>/dev/null; true" > /dev/null 2>&1
+      tested=$((tested + 1))
+      if grep -q VX_OK <<< "$res"; then
+        detail "$a <-> $b: VXLAN over Tailscale OK"
+      else
+        failed=$((failed + 1))
+        err="$(printf '%s\n%s\n' "$res" "$(cat "$WORK/vx.$b")" | grep -v 'VX_FAIL' | grep -v '^$' | head -n1 | cut -c1-120)"
+        bad "$a <-> $b: VXLAN over Tailscale failed at MTU 1200 ${err:+($err)}"
+      fi
+    done
+  done
+  OVERLAY_ACTIVE=0
+  if [ "$failed" -eq 0 ]; then ok "VXLAN with MTU 1200 works between all $tested pairs"; fi
+}
+
+preflight() {
+  local quick=0
+  if [ "${1:-}" = "--quick" ]; then quick=1; fi
+  echo "preflight on $(date '+%F %T') from $(hostname)"
+  pf_nodes
+  pf_facts
+  if [ "${#REACH[@]}" -ge 2 ]; then
+    pf_tcp
+    pf_udp
+    pf_path
+    if [ "$quick" = "0" ]; then pf_overlay; else info "(--quick: overlay test skipped)"; fi
+  else
+    bad "fewer than 2 VMs reachable over SSH: network tests skipped"
+  fi
+  summary
+}
+
+# =====================================================================
+# Later stages: add one function per stage here and call it from the case below
+# =====================================================================
+todo() { echo "check '$1' is not written yet (stage $2)"; return 2; }
+check_cluster() { todo cluster "2-3"; }
+check_gluster() { todo gluster "2-3"; }
+check_harbor()  { todo harbor 4; }
+check_metrics() { todo metrics 5; }
+check_coroot()  { todo coroot 5; }
+check_update()  { todo update 6; }
+
+usage() { echo "usage: bash tests/check.sh preflight [--quick] | cluster | gluster | harbor | metrics | coroot | update | all"; }
+
+case "${1:-}" in
+  preflight) shift; preflight "$@"; rc=$? ;;
+  cluster)   check_cluster; rc=$? ;;
+  gluster)   check_gluster; rc=$? ;;
+  harbor)    check_harbor;  rc=$? ;;
+  metrics)   check_metrics; rc=$? ;;
+  coroot)    check_coroot;  rc=$? ;;
+  update)    check_update;  rc=$? ;;
+  all)       preflight; rc=$?
+             echo; echo "(other checks are not written yet: they are added stage by stage)" ;;
+  *)         usage; rc=2 ;;
+esac
+exit "$rc"
