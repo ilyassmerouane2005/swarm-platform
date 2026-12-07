@@ -3,7 +3,9 @@
 #
 # Usage (run from the operator machine, which must be in the tailnet):
 #   bash tests/check.sh preflight [--quick]   stage 0-1: are the 5 VMs ready?
-#   bash tests/check.sh cluster | gluster | harbor | metrics | coroot | update   (later stages)
+#   bash tests/check.sh gluster               stage 2: GlusterFS replica-3 + worker mounts
+#   bash tests/check.sh cluster               stage 3: Docker Swarm quorum, labels, overlay nets
+#   bash tests/check.sh harbor | metrics | coroot | update   (later stages)
 #   bash tests/check.sh all
 #
 #   VERBOSE=1 bash tests/check.sh preflight   show every pair / port, not just problems
@@ -17,11 +19,14 @@ require_file "$NODES_FILE"
 set +e   # a check must keep going after a failure (lib.sh turned errexit on)
 
 VERBOSE="${VERBOSE:-0}"
+OBS_NODE="${OBS_NODE:-worker-02}"
+OVERLAY_NETS="${OVERLAY_NETS:-app-net obs-net}"
 WORK="$(mktemp -d /tmp/swarm_check.XXXXXX)"
 
 # ---------- Result helpers ----------
 if [ -t 1 ]; then G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; N=$'\033[0m'; else G=""; R=""; Y=""; N=""; fi
 PASS=0; FAIL=0; WARN=0
+reset_counts() { PASS=0; FAIL=0; WARN=0; }
 ok()      { echo "  ${G}PASS${N} $*"; PASS=$((PASS + 1)); }
 bad()     { echo "  ${R}FAIL${N} $*"; FAIL=$((FAIL + 1)); }
 wn()      { echo "  ${Y}WARN${N} $*"; WARN=$((WARN + 1)); }
@@ -159,7 +164,7 @@ else:
 EOF
 
 # =====================================================================
-# preflight
+# preflight (stage 0-1)
 # =====================================================================
 R_UDP="/tmp/swarm_pf_udp.remote.py"
 UOUT="/tmp/swarm_pf_udp.out"
@@ -398,6 +403,8 @@ pf_overlay() {
 }
 
 preflight() {
+  reset_counts
+  REACH=()
   local quick=0
   if [ "${1:-}" = "--quick" ]; then quick=1; fi
   echo "preflight on $(date '+%F %T') from $(hostname)"
@@ -415,17 +422,267 @@ preflight() {
 }
 
 # =====================================================================
+# gluster (stage 2)
+# =====================================================================
+check_gluster() {
+  reset_counts
+  echo "gluster check on $(date '+%F %T') from $(hostname)"
+
+  local m w n fs wfs peers vinfo vstatus auth_line missing_ip ip online heal_out heal_entries got brick_missing
+  local test_token="check-gluster-$(date +%s)"
+  local test_file="/mnt/gv_apps/.check_gluster_test"
+
+  section "1. Managers: glusterd, XFS brick mount, fstab, and brick subdirectory"
+  for m in $(nodes_by_role manager); do
+    if ! node_ready "$m"; then bad "$m has no real Tailscale IP in nodes.env"; continue; fi
+
+    if run_on "$m" "systemctl is-active --quiet glusterd" 2>/dev/null; then
+      ok "$m: glusterd is active"
+    else
+      bad "$m: glusterd is not active (run 02_gluster.sh)"
+    fi
+
+    fs="$(run_on "$m" "mountpoint -q /data/brick1 && findmnt -no FSTYPE /data/brick1" 2>/dev/null)"
+    if [ "$fs" = "xfs" ]; then
+      ok "$m: /data/brick1 mounted as xfs"
+    else
+      bad "$m: /data/brick1 not mounted as xfs (got '${fs:-unmounted}')"
+    fi
+
+    if run_on "$m" "grep -q '[[:space:]]/data/brick1[[:space:]]' /etc/fstab" 2>/dev/null; then
+      ok "$m: /data/brick1 present in /etc/fstab"
+    else
+      bad "$m: /data/brick1 missing from /etc/fstab"
+    fi
+
+    if run_on "$m" "sudo -n test -d /data/brick1/gv_apps" 2>/dev/null; then
+      ok "$m: brick directory /data/brick1/gv_apps exists"
+    else
+      bad "$m: brick directory /data/brick1/gv_apps missing"
+    fi
+  done
+
+  section "2. Trusted storage pool and volume gv_apps (from manager-01)"
+  peers="$(run_on manager-01 "sudo -n gluster peer status" 2>/dev/null | grep -c 'Peer in Cluster (Connected)')"
+  if [ "${peers:-0}" -ge 2 ]; then
+    ok "manager-01 sees $peers connected peers (3-node trusted pool)"
+  else
+    bad "expected 2 connected Gluster peers on manager-01, found '${peers:-0}'"
+  fi
+
+  vinfo="$(run_on manager-01 "sudo -n gluster volume info gv_apps" 2>/dev/null)"
+  if grep -q 'Status: Started' <<< "$vinfo"; then
+    ok "volume gv_apps is Started"
+  else
+    bad "volume gv_apps is missing or not Started"
+  fi
+
+  if grep -qE 'Type: Replicate' <<< "$vinfo" && grep -qE 'Number of Bricks:.*= 3' <<< "$vinfo"; then
+    ok "volume gv_apps is replica-3"
+  else
+    bad "volume gv_apps is not configured as replica-3"
+  fi
+
+  auth_line="$(awk -F': ' '/auth\.allow/{print $2}' <<< "$vinfo" | tr -d ' \r')"
+  missing_ip=""
+  for n in $ALL_NODES; do
+    ip="$(node_ip "$n")"
+    if ! grep -q ",$ip," <<< ",$auth_line,"; then
+      missing_ip="$missing_ip $n($ip)"
+    fi
+  done
+  if [ -z "$missing_ip" ]; then
+    ok "auth.allow includes all 5 cluster Tailscale IPs"
+  else
+    bad "auth.allow missing IPs:$missing_ip (current: '${auth_line:-none}')"
+  fi
+
+  vstatus="$(run_on manager-01 "sudo -n gluster volume status gv_apps detail" 2>/dev/null)"
+  online="$(grep -cE '^Online[[:space:]]*:[[:space:]]*Y$' <<< "$vstatus")"
+  if [ "${online:-0}" -eq 3 ]; then
+    ok "all 3 bricks report Online: Y"
+  else
+    bad "expected 3 online bricks, found '${online:-0}'"
+  fi
+
+  if heal_out="$(run_on manager-01 "sudo -n gluster volume heal gv_apps info" 2>/dev/null)"; then
+    heal_entries="$(awk '/Number of entries:/{sum += $4} END{print sum + 0}' <<< "$heal_out")"
+    if [ "${heal_entries:-0}" -eq 0 ]; then
+      ok "no pending heal entries on gv_apps (0 entries)"
+    else
+      wn "gv_apps currently has $heal_entries entries waiting to heal"
+    fi
+  else
+    bad "could not query 'gluster volume heal gv_apps info' on manager-01"
+  fi
+
+  section "3. Workers: FUSE mount and _netdev fstab entry"
+  for w in $(nodes_by_role worker); do
+    if ! node_ready "$w"; then bad "$w has no real Tailscale IP in nodes.env"; continue; fi
+
+    wfs="$(run_on "$w" "mountpoint -q /mnt/gv_apps && findmnt -no FSTYPE /mnt/gv_apps" 2>/dev/null)"
+    if [ "$wfs" = "fuse.glusterfs" ]; then
+      ok "$w: /mnt/gv_apps mounted (fuse.glusterfs)"
+    else
+      bad "$w: /mnt/gv_apps not mounted as fuse.glusterfs (got '${wfs:-unmounted}')"
+    fi
+
+    if run_on "$w" "grep '[[:space:]]/mnt/gv_apps[[:space:]]' /etc/fstab | grep -q '_netdev' && grep '[[:space:]]/mnt/gv_apps[[:space:]]' /etc/fstab | grep -q 'backup-volfile-servers='" 2>/dev/null; then
+      ok "$w: /etc/fstab has _netdev and backup-volfile-servers"
+    else
+      bad "$w: /etc/fstab entry for /mnt/gv_apps is missing _netdev or backup-volfile-servers"
+    fi
+  done
+
+  section "4. Live replication test (worker-01 -> worker-02 + all 3 manager bricks)"
+  if run_on worker-01 "echo '$test_token' | sudo -n tee '$test_file' > /dev/null" 2>/dev/null; then
+    got="$(run_on worker-02 "cat '$test_file'" 2>/dev/null)"
+    if [ "$got" = "$test_token" ]; then
+      ok "file written on worker-01 read back identically on worker-02"
+    else
+      bad "replication mismatch: wrote '$test_token' on worker-01, read '${got:-nothing}' on worker-02"
+    fi
+
+    brick_missing=""
+    for m in $(nodes_by_role manager); do
+      if ! run_on "$m" "sudo -n test -f /data/brick1/gv_apps/.check_gluster_test" 2>/dev/null; then
+        brick_missing="$brick_missing $m"
+      fi
+    done
+    if [ -z "$brick_missing" ]; then
+      ok "test file replicated to all 3 manager bricks"
+    else
+      bad "test file missing on manager brick(s):$brick_missing"
+    fi
+
+    run_on worker-02 "sudo -n rm -f '$test_file'" 2>/dev/null
+  else
+    bad "could not write test file to /mnt/gv_apps on worker-01"
+  fi
+
+  summary
+}
+
+# =====================================================================
+# cluster (stage 3)
+# =====================================================================
+check_cluster() {
+  reset_counts
+  echo "cluster check on $(date '+%F %T') from $(hostname)"
+
+  local mgr="" m n node_lines ready leaders reachable missing_nodes addr exp avail obs_val net drv att mtu subnet
+
+  section "1. Swarm membership and 3-manager Raft quorum"
+  for m in $(nodes_by_role manager); do
+    node_ready "$m" || continue
+    if node_lines="$(run_on "$m" "sudo -n docker node ls --format '{{.Hostname}}|{{.Status}}|{{.ManagerStatus}}'" 2>/dev/null)" && [ -n "$node_lines" ]; then
+      mgr="$m"
+      break
+    fi
+  done
+
+  if [ -z "$mgr" ]; then
+    bad "no Swarm manager answered 'docker node ls' (run 03_swarm.sh first)"
+    summary
+    return $?
+  fi
+  detail "queried Swarm state via $mgr"
+
+  ready="$(awk -F'|' '$2 == "Ready" {c++} END{print c+0}' <<< "$node_lines")"
+  leaders="$(awk -F'|' '$3 == "Leader" {c++} END{print c+0}' <<< "$node_lines")"
+  reachable="$(awk -F'|' '$3 == "Reachable" {c++} END{print c+0}' <<< "$node_lines")"
+
+  if [ "$ready" -eq 5 ]; then
+    ok "all 5 Swarm nodes are Ready"
+  else
+    bad "expected 5 Ready Swarm nodes, found $ready"
+  fi
+
+  if [ "$leaders" -eq 1 ] && [ "$reachable" -eq 2 ]; then
+    ok "Raft quorum healthy (1 Leader + 2 Reachable managers)"
+  else
+    bad "unexpected manager quorum: $leaders Leader, $reachable Reachable (expected 1 Leader + 2 Reachable)"
+  fi
+
+  missing_nodes=""
+  for n in $ALL_NODES; do
+    if ! awk -F'|' -v h="$n" '$1 == h {f=1} END{exit !f}' <<< "$node_lines"; then
+      missing_nodes="$missing_nodes $n"
+    fi
+  done
+  if [ -z "$missing_nodes" ]; then
+    ok "all 5 expected hostnames are present in Swarm"
+  else
+    bad "missing Swarm nodes:$missing_nodes"
+  fi
+
+  section "2. Tailscale IP binding on every node"
+  for n in $ALL_NODES; do
+    if ! node_ready "$n"; then bad "$n has no real Tailscale IP in nodes.env"; continue; fi
+    exp="$(node_ip "$n")"
+    addr="$(run_on "$n" "sudo -n docker info --format '{{.Swarm.NodeAddr}}'" 2>/dev/null)"
+    if [ "$addr" = "$exp" ]; then
+      ok "$n: Swarm NodeAddr is Tailscale IP ($addr)"
+    else
+      bad "$n: Swarm NodeAddr is '${addr:-none}', expected Tailscale IP '$exp'"
+    fi
+  done
+
+  section "3. Manager availability and observability node label"
+  for m in $(nodes_by_role manager); do
+    avail="$(run_on "$mgr" "sudo -n docker node inspect --format '{{.Spec.Availability}}' '$m'" 2>/dev/null)"
+    if [ "$avail" = "active" ]; then
+      ok "$m: availability is active"
+    else
+      bad "$m: availability is '${avail:-?}', expected active (do not drain managers)"
+    fi
+  done
+
+  obs_val="$(run_on "$mgr" "sudo -n docker node inspect --format '{{with index .Spec.Labels \"obs\"}}{{.}}{{end}}' '$OBS_NODE'" 2>/dev/null)"
+  if [ "$obs_val" = "true" ]; then
+    ok "$OBS_NODE has label obs=true"
+  else
+    bad "$OBS_NODE is missing label obs=true (got '${obs_val:-none}')"
+  fi
+
+  section "4. Overlay networks ($OVERLAY_NETS) and MTU"
+  for net in $OVERLAY_NETS; do
+    drv="$(run_on "$mgr" "sudo -n docker network inspect --format '{{.Driver}}' '$net'" 2>/dev/null)"
+    att="$(run_on "$mgr" "sudo -n docker network inspect --format '{{.Attachable}}' '$net'" 2>/dev/null)"
+    mtu="$(run_on "$mgr" "sudo -n docker network inspect --format '{{with index .Options \"com.docker.network.driver.mtu\"}}{{.}}{{end}}' '$net'" 2>/dev/null)"
+    subnet="$(run_on "$mgr" "sudo -n docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' '$net'" 2>/dev/null)"
+
+    if [ "$drv" = "overlay" ] && [ "$att" = "true" ]; then
+      ok "$net: overlay + attachable (subnet: ${subnet:-?})"
+    else
+      bad "$net: expected attachable overlay network (driver='${drv:-missing}', attachable='${att:-?}')"
+      continue
+    fi
+
+    if [[ "$mtu" =~ ^[0-9]+$ ]] && [ "$mtu" -le 1200 ]; then
+      ok "$net: MTU set to $mtu (safe over Tailscale)"
+    else
+      bad "$net: MTU is '${mtu:-default}', expected <= 1200"
+    fi
+
+    if grep -q '^10\.0\.2\.' <<< "$subnet"; then
+      bad "$net: subnet $subnet collides with VirtualBox NAT (10.0.2.0/24)"
+    fi
+  done
+
+  summary
+}
+
+# =====================================================================
 # Later stages: add one function per stage here and call it from the case below
 # =====================================================================
 todo() { echo "check '$1' is not written yet (stage $2)"; return 2; }
-check_cluster() { todo cluster "2-3"; }
-check_gluster() { todo gluster "2-3"; }
 check_harbor()  { todo harbor 4; }
 check_metrics() { todo metrics 5; }
 check_coroot()  { todo coroot 5; }
 check_update()  { todo update 6; }
 
-usage() { echo "usage: bash tests/check.sh preflight [--quick] | cluster | gluster | harbor | metrics | coroot | update | all"; }
+usage() { echo "usage: bash tests/check.sh preflight [--quick] | gluster | cluster | harbor | metrics | coroot | update | all"; }
 
 case "${1:-}" in
   preflight) shift; preflight "$@"; rc=$? ;;
@@ -435,8 +692,11 @@ case "${1:-}" in
   metrics)   check_metrics; rc=$? ;;
   coroot)    check_coroot;  rc=$? ;;
   update)    check_update;  rc=$? ;;
-  all)       preflight; rc=$?
-             echo; echo "(other checks are not written yet: they are added stage by stage)" ;;
+  all)       rc=0
+             preflight     || rc=1
+             check_gluster || rc=1
+             check_cluster || rc=1
+             echo; echo "(stages 4-6 checks are not written yet: they are added stage by stage)" ;;
   *)         usage; rc=2 ;;
 esac
 exit "$rc"
