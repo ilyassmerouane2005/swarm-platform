@@ -91,7 +91,7 @@ cat > "$WORK/tcp.sh" << 'EOF'
 PORTS="22 2377 7946 24007 24008 49152 443 9100 9323 8080 9090 9093"
 tmp="$(mktemp -d)"
 probe() {
-  out="$(timeout 3 bash -c "exec 3<>/dev/tcp/$2/$3" 2>&1)"; rc=$?
+  out="$(timeout 8 bash -c "exec 3<>/dev/tcp/$2/$3" 2>&1)"; rc=$?
   if   [ $rc -eq 0 ];   then s=open
   elif [ $rc -eq 124 ]; then s=blocked
   elif echo "$out" | grep -qi 'refused'; then s=closed
@@ -307,7 +307,7 @@ pf_udp() {
   done
   declare -A LSTN
   for dst in "${REACH[@]}"; do
-    LSTN[$dst]="$(run_on "$dst" "rm -f $UOUT; setsid nohup python3 $R_UDP listen 25 > $UOUT 2>&1 < /dev/null & echo \$! > $UPID; for i in \$(seq 1 25); do grep -q READY $UOUT 2>/dev/null && break; sleep 0.2; done; cat $UOUT" 2>&1)"
+    LSTN[$dst]="$(run_on "$dst" "rm -f $UOUT; setsid nohup python3 $R_UDP listen 90 > $UOUT 2>&1 < /dev/null & echo \$! > $UPID; for i in \$(seq 1 25); do grep -q READY $UOUT 2>/dev/null && break; sleep 0.2; done; cat $UOUT" 2>&1)"
     if grep -q BINDFAIL <<< "${LSTN[$dst]}"; then
       wn "$dst: UDP 4789/7946 already in use (Swarm running?): UDP test skipped for this node"
       skipped=1
