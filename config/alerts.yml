@@ -1,0 +1,47 @@
+# Five core platform alert rules required by design specification
+groups:
+  - name: platform_alerts
+    rules:
+      # Always-firing alert to verify the Prometheus -> Alertmanager pipeline
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: info
+        annotations:
+          summary: "Alerting pipeline is alive"
+
+      # Triggered when any node-exporter target becomes unreachable for 1 minute
+      - alert: NodeDown
+        expr: up{job="node-exporter"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node {{ $labels.instance }} is down"
+
+      # Triggered when average CPU utilization exceeds 85% for 2 minutes
+      - alert: HighCpu
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+
+      # Triggered when available memory drops below 15% for 2 minutes
+      - alert: HighMemory
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}"
+
+      # Triggered when root filesystem usage exceeds 85% for 2 minutes
+      - alert: DiskFillingUp
+        expr: (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100 > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Root disk filling up on {{ $labels.instance }}"

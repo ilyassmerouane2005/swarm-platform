@@ -1,0 +1,111 @@
+version: "3.8"
+
+networks:
+  obs-net:
+    external: true
+  app-net:
+    external: true
+
+configs:
+  prometheus_yml:
+    file: ../config/prometheus.yml
+  alerts_yml:
+    file: ../config/alerts.yml
+  alertmanager_yml:
+    file: ../config/alertmanager.yml
+
+volumes:
+  prom_data:
+  alert_data:
+
+services:
+  # Prometheus server pinned to worker-02 with 2-day retention and remote-write enabled for Coroot
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=2d'
+      - '--web.enable-remote-write-receiver'
+      - '--web.enable-lifecycle'
+    configs:
+      - source: prometheus_yml
+        target: /etc/prometheus/prometheus.yml
+      - source: alerts_yml
+        target: /etc/prometheus/alerts.yml
+    volumes:
+      - prom_data:/prometheus
+    ports:
+      - target: 9090
+        published: 9090
+        protocol: tcp
+        mode: host
+    networks:
+      - obs-net
+      - app-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.obs == true
+      resources:
+        limits:
+          memory: 1024M
+        reservations:
+          memory: 256M
+
+  # Alertmanager service pinned to worker-02
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    configs:
+      - source: alertmanager_yml
+        target: /etc/alertmanager/alertmanager.yml
+    volumes:
+      - alert_data:/alertmanager
+    ports:
+      - target: 9093
+        published: 9093
+        protocol: tcp
+        mode: host
+    networks:
+      - obs-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.obs == true
+      resources:
+        limits:
+          memory: 256M
+
+  # Global host-level metrics exporter running on all 5 Swarm nodes
+  node-exporter:
+    image: prom/node-exporter:v1.8.1
+    command:
+      - '--path.rootfs=/host'
+    volumes:
+      - /:/host:ro,rslave
+    networks:
+      - obs-net
+    deploy:
+      mode: global
+      resources:
+        limits:
+          memory: 128M
+
+  # Global container resource metrics exporter running on all 5 Swarm nodes
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - obs-net
+    deploy:
+      mode: global
+      resources:
+        limits:
+          memory: 256M

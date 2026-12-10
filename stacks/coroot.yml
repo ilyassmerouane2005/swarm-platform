@@ -1,0 +1,56 @@
+version: "3.8"
+
+networks:
+  obs-net:
+    external: true
+
+volumes:
+  coroot_data:
+  clickhouse_data:
+
+services:
+  # ClickHouse database for Coroot traces, logs, and profiles on worker-02
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    networks:
+      - obs-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.obs == true
+      resources:
+        limits:
+          memory: 1024M
+        reservations:
+          memory: 384M
+
+  # Coroot observability server connected to shared Prometheus and ClickHouse
+  coroot:
+    image: ghcr.io/coroot/coroot:latest
+    command:
+      - '--data-dir=/data'
+      - '--bootstrap-prometheus-url=http://prometheus:9090'
+      - '--bootstrap-refresh-interval=15s'
+      - '--bootstrap-clickhouse-address=clickhouse:9000'
+    volumes:
+      - coroot_data:/data
+    ports:
+      - target: 8080
+        published: 8080
+        protocol: tcp
+        mode: host
+    networks:
+      - obs-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.obs == true
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 256M

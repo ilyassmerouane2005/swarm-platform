@@ -1,0 +1,51 @@
+# Prometheus global configuration and scrape targets
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Alerting rules file path inside the container
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+# Alertmanager endpoint
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # Scrape Prometheus self-metrics
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Discover global node-exporter tasks via Docker Swarm internal DNS
+  - job_name: 'node-exporter'
+    dns_sd_configs:
+      - names: ['tasks.node-exporter']
+        type: 'A'
+        port: 9100
+
+  # Discover global cAdvisor tasks via Docker Swarm internal DNS
+  - job_name: 'cadvisor'
+    dns_sd_configs:
+      - names: ['tasks.cadvisor']
+        type: 'A'
+        port: 8080
+
+  # Scrape Docker daemon metrics across all 5 Tailscale nodes
+  - job_name: 'docker-engine'
+    static_configs:
+      - targets:
+          - '100.88.94.28:9323'
+          - '100.92.140.101:9323'
+          - '100.91.11.112:9323'
+          - '100.69.144.120:9323'
+          - '100.116.154.60:9323'
+
+  # Scrape pilot application metrics once deployed in stage 6
+  - job_name: 'pilot-app'
+    dns_sd_configs:
+      - names: ['tasks.pilot-app']
+        type: 'A'
+        port: 8000
