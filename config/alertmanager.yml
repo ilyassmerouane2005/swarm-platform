@@ -1,13 +1,17 @@
-# Minimal Alertmanager routing configuration
-global:
-  resolve_timeout: 5m
+# config/alertmanager.yml - where alerts are delivered (stage 5).
+# Replaces config/altermanager.yml (typo in the old file name: delete that file).
+#
+# For the lab, alerts are shown in Alertmanager's web page:
+#   http://worker-02:9093   (open it from a VM's browser)
+# To also receive e-mails, add an email_configs block to the "default"
+# receiver (SMTP server, from, to, password) - see the Alertmanager docs.
 
 route:
-  group_by: ['alertname', 'instance']
-  group_wait: 10s
+  receiver: default
+  group_by: [alertname, instance]   # one notification per problem and per VM
+  group_wait: 10s                   # wait a bit to group related alerts
   group_interval: 1m
-  repeat_interval: 1h
-  receiver: 'default-receiver'
+  repeat_interval: 4h               # remind every 4 hours while still firing
 
 receivers:
-  - name: 'default-receiver'
+  - name: default

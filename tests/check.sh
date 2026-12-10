@@ -5,7 +5,10 @@
 #   bash tests/check.sh preflight [--quick]   stage 0-1: are the 5 VMs ready?
 #   bash tests/check.sh gluster               stage 2: GlusterFS replica-3 + worker mounts
 #   bash tests/check.sh cluster               stage 3: Docker Swarm quorum, labels, overlay nets
-#   bash tests/check.sh harbor | metrics | coroot | update   (later stages)
+#   bash tests/check.sh harbor                stage 4: Harbor registry, CA trust, robot pulls
+#   bash tests/check.sh metrics               stage 5: Prometheus targets, alert rules, Alertmanager
+#   bash tests/check.sh coroot                stage 5: Coroot stack + node-agent on every VM
+#   bash tests/check.sh update                stage 6 (not written yet)
 #   bash tests/check.sh all
 #
 #   VERBOSE=1 bash tests/check.sh preflight   show every pair / port, not just problems
@@ -772,9 +775,136 @@ print(" ".join(states) or "none")
 # =====================================================================
 # Later stages: add one function per stage here and call it from the case below
 # =====================================================================
+# Prints "name current/desired" for each service of a Swarm stack (asked on manager-01)
+stack_services() {
+  run_on manager-01 "sudo -n docker service ls --filter label=com.docker.stack.namespace=$1 --format '{{.Name}} {{.Replicas}}'" 2>/dev/null
+}
+
+# PASS/FAIL for each expected service of a stack: check_services STACK "svc:desired ..."
+check_services() {
+  local stack="$1" want="$2" lines item svc des got
+  lines="$(stack_services "$stack")"
+  if [ -z "$lines" ]; then
+    bad "stack '$stack' is not deployed (run 05_observability.sh)"
+    return
+  fi
+  for item in $want; do
+    svc="${stack}_${item%%:*}"; des="${item##*:}"
+    got="$(awk -v s="$svc" '$1 == s { print $2 }' <<< "$lines")"
+    if [ "$got" = "$des/$des" ]; then ok "$svc running ($got)"
+    elif [ -z "$got" ]; then bad "$svc missing from stack '$stack'"
+    else bad "$svc running ${got%% *} (expected $des/$des). Look at: sudo docker service ps $svc --no-trunc"; fi
+  done
+}
+
+# =====================================================================
+# metrics (stage 5): Prometheus, node-exporter, Alertmanager
+# =====================================================================
+check_metrics() {
+  reset_counts
+  echo "metrics check on $(date '+%F %T') from $(hostname)"
+  local w2 prom am out down rules watchdog others
+  w2="$(node_ip "$OBS_NODE")"
+  prom="http://$w2:9090"
+  am="http://$w2:9093"
+
+  section "1. Swarm stack 'obs'"
+  check_services obs "prometheus:1 alertmanager:1 node-exporter:5"
+
+  section "2. Prometheus on $OBS_NODE"
+  if curl -fsS -m 8 "$prom/-/healthy" > /dev/null 2>&1; then ok "Prometheus answers on $prom"
+  else bad "Prometheus does not answer on $prom (sudo docker service logs obs_prometheus)"; fi
+
+  out="$(curl -fsS -m 10 "$prom/api/v1/targets?state=active" 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    ts = json.load(sys.stdin)["data"]["activeTargets"]
+except Exception:
+    sys.exit()
+for t in ts:
+    print(t["labels"]["job"], t["labels"]["instance"], t["health"])
+' 2>/dev/null)"
+  local job n count
+  for job in node docker; do
+    count="$(awk -v j="$job" '$1 == j && $3 == "up"' <<< "$out" | wc -l)"
+    down="$(awk -v j="$job" '$1 == j && $3 != "up" { printf "%s ", $2 }' <<< "$out")"
+    if [ "$count" -eq 5 ]; then ok "job '$job': 5/5 VMs scraped"
+    else bad "job '$job': $count/5 up. Down: ${down:-none listed} (port $([ "$job" = node ] && echo 9100 || echo 9323) open on tailscale0?)"; fi
+  done
+  for job in prometheus alertmanager; do
+    if awk -v j="$job" '$1 == j && $3 == "up"' <<< "$out" | grep -q .; then ok "job '$job' is up"
+    else bad "job '$job' is not up"; fi
+  done
+
+  rules="$(curl -fsS -m 10 "$prom/api/v1/rules" 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    gs = json.load(sys.stdin)["data"]["groups"]
+except Exception:
+    print(0); sys.exit()
+print(sum(len(g["rules"]) for g in gs))
+' 2>/dev/null)"
+  if [ "${rules:-0}" -ge 5 ]; then ok "$rules alert rules loaded from alerts.yml"
+  else bad "only ${rules:-0} alert rules loaded (alerts.yml mounted? sudo docker service logs obs_prometheus)"; fi
+
+  section "3. Alerting chain: Prometheus -> Alertmanager"
+  watchdog="$(curl -fsS -m 10 "$am/api/v2/alerts" 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    alerts = json.load(sys.stdin)
+except Exception:
+    print("noanswer"); sys.exit()
+names = [a["labels"].get("alertname") for a in alerts]
+print("yes" if "Watchdog" in names else "no", " ".join(sorted(set(n for n in names if n != "Watchdog"))))
+' 2>/dev/null)"
+  case "$watchdog" in
+    yes*) ok "Alertmanager received the Watchdog test alert (whole chain works)"
+          others="${watchdog#yes}"; others="${others# }"
+          if [ -n "$others" ]; then wn "other alerts firing now: $others"; fi ;;
+    no*)  bad "Alertmanager answers but has no Watchdog alert yet (wait 1 minute, then check again)" ;;
+    *)    bad "Alertmanager does not answer on $am" ;;
+  esac
+
+  summary
+}
+
+# =====================================================================
+# coroot (stage 5): Coroot stack + node-agent on every VM
+# =====================================================================
+check_coroot() {
+  reset_counts
+  echo "coroot check on $(date '+%F %T') from $(hostname)"
+  local w2 code n st restarts
+  w2="$(node_ip "$OBS_NODE")"
+
+  section "1. Swarm stack 'coroot'"
+  check_services coroot "server:1 clickhouse:1 cluster-agent:1"
+
+  section "2. Coroot web UI"
+  code="$(curl -s -m 8 -o /dev/null -w '%{http_code}' "http://$w2:8080/" 2>/dev/null)"
+  case "$code" in
+    2??|3??) ok "Coroot answers on http://$OBS_NODE:8080 (HTTP $code)" ;;
+    *)       bad "Coroot does not answer on http://$w2:8080 (HTTP ${code:-none}). Look at: sudo docker service logs coroot_server" ;;
+  esac
+
+  section "3. coroot-node-agent on every VM (docker run, privileged)"
+  for n in $ALL_NODES; do
+    node_ready "$n" || { bad "$n has no real Tailscale IP in nodes.env"; continue; }
+    read -r st restarts <<< "$(run_on "$n" "sudo -n docker inspect -f '{{.State.Status}} {{.RestartCount}}' coroot-node-agent" 2>/dev/null)"
+    if [ "$st" = "running" ] && [ "${restarts:-0}" -lt 3 ]; then
+      ok "$n: node-agent running"
+    elif [ "$st" = "running" ]; then
+      wn "$n: node-agent running but restarted $restarts times (sudo docker logs coroot-node-agent)"
+    else
+      bad "$n: node-agent is '${st:-missing}' (run 05_observability.sh, then: sudo docker logs coroot-node-agent)"
+    fi
+  done
+  info "Open http://$OBS_NODE:8080 from a VM: the 5 VMs must appear under Nodes."
+
+  summary
+}
+
 todo() { echo "check '$1' is not written yet (stage $2)"; return 2; }
-check_metrics() { todo metrics 5; }
-check_coroot()  { todo coroot 5; }
 check_update()  { todo update 6; }
 
 usage() { echo "usage: bash tests/check.sh preflight [--quick] | gluster | cluster | harbor | metrics | coroot | update | all"; }
@@ -792,7 +922,9 @@ case "${1:-}" in
              check_gluster || rc=1
              check_cluster || rc=1
              check_harbor  || rc=1
-             echo; echo "(stages 5-6 checks are not written yet: they are added stage by stage)" ;;
+             check_metrics || rc=1
+             check_coroot  || rc=1
+             echo; echo "(stage 6 check is not written yet)" ;;
   *)         usage; rc=2 ;;
 esac
 exit "$rc"

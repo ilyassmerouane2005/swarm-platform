@@ -1,47 +1,58 @@
-# Five core platform alert rules required by design specification
+# config/alerts.yml - alert rules evaluated by Prometheus (stage 5).
+# "for" = how long the condition must stay true before the alert fires.
+# Firing alerts go to Alertmanager (http://worker-02:9093).
+
 groups:
-  - name: platform_alerts
+  - name: platform
     rules:
-      # Always-firing alert to verify the Prometheus -> Alertmanager pipeline
+      # Always firing, on purpose: proves the whole chain
+      # Prometheus -> rule -> Alertmanager works (the PDF's "test alert").
       - alert: Watchdog
         expr: vector(1)
         labels:
-          severity: info
+          severity: none
         annotations:
-          summary: "Alerting pipeline is alive"
+          summary: "Test alert: always firing, proves alerting works end to end"
 
-      # Triggered when any node-exporter target becomes unreachable for 1 minute
+      # A VM stopped answering (powered off, asleep, Tailscale down) - failure tests S1-S3
       - alert: NodeDown
-        expr: up{job="node-exporter"} == 0
+        expr: up{job="node"} == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "Node {{ $labels.instance }} is down"
+          summary: "{{ $labels.instance }} is not answering"
 
-      # Triggered when average CPU utilization exceeds 85% for 2 minutes
+      - alert: DockerEngineDown
+        expr: up{job="docker"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Docker Engine metrics on {{ $labels.instance }} are not answering"
+
+      # CPU overload - failure test S4
       - alert: HighCpu
-        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 85
+        expr: 100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100 > 85
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "High CPU usage on {{ $labels.instance }}"
+          summary: "CPU above 85% on {{ $labels.instance }} for 2 minutes"
 
-      # Triggered when available memory drops below 15% for 2 minutes
-      - alert: HighMemory
-        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+      - alert: LowMemory
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "High memory usage on {{ $labels.instance }}"
+          summary: "Less than 10% RAM available on {{ $labels.instance }}"
 
-      # Triggered when root filesystem usage exceeds 85% for 2 minutes
-      - alert: DiskFillingUp
-        expr: (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100 > 85
-        for: 2m
+      # Disks, including the Gluster bricks (/data/brick1)
+      - alert: DiskAlmostFull
+        expr: node_filesystem_avail_bytes{fstype=~"ext4|xfs"} / node_filesystem_size_bytes{fstype=~"ext4|xfs"} < 0.15
+        for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Root disk filling up on {{ $labels.instance }}"
+          summary: "Less than 15% free on {{ $labels.mountpoint }} ({{ $labels.instance }})"

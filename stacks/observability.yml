@@ -1,111 +1,122 @@
-version: "3.8"
-
-networks:
-  obs-net:
-    external: true
-  app-net:
-    external: true
-
-configs:
-  prometheus_yml:
-    file: ../config/prometheus.yml
-  alerts_yml:
-    file: ../config/alerts.yml
-  alertmanager_yml:
-    file: ../config/alertmanager.yml
-
-volumes:
-  prom_data:
-  alert_data:
+# stacks/observability.yml - Swarm stack "obs" (stage 5): metrics and alerts.
+#
+# Deployed by scripts/05_observability.sh, which sets the ${...} variables:
+#   CONFIG_DIR            absolute path of the repo's config/ folder
+#   PROM_CFG, ALERTS_CFG, AM_CFG   short hash of each config file (see "configs" below)
+#   MANAGER_01_IP ... WORKER_02_IP Tailscale IPs from nodes.env
+#
+# Services:
+#   prometheus     1 copy on the obs=true node (worker-02): collects and stores metrics
+#   alertmanager   1 copy on worker-02: receives alerts from Prometheus
+#   node-exporter  1 copy on EVERY node (mode: global): CPU/RAM/disk of that VM
+#
+# Ports use "mode: host": the port opens directly on the VM running the task,
+# without Swarm's routing mesh (the "ingress" network). The ingress network
+# keeps Docker's default MTU, too big for Tailscale, so we avoid it.
 
 services:
-  # Prometheus server pinned to worker-02 with 2-day retention and remote-write enabled for Coroot
   prometheus:
-    image: prom/prometheus:v2.53.0
+    image: prom/prometheus:v2.53.5
     command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--storage.tsdb.retention.time=2d'
-      - '--web.enable-remote-write-receiver'
-      - '--web.enable-lifecycle'
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+      - --web.enable-remote-write-receiver   # Coroot writes its metrics here
     configs:
       - source: prometheus_yml
         target: /etc/prometheus/prometheus.yml
       - source: alerts_yml
         target: /etc/prometheus/alerts.yml
     volumes:
-      - prom_data:/prometheus
+      - prometheus_data:/prometheus          # local disk of worker-02, not GlusterFS
+    extra_hosts:                             # lets prometheus.yml use the VM names
+      - "manager-01:${MANAGER_01_IP}"
+      - "manager-02:${MANAGER_02_IP}"
+      - "manager-03:${MANAGER_03_IP}"
+      - "worker-01:${WORKER_01_IP}"
+      - "worker-02:${WORKER_02_IP}"
     ports:
       - target: 9090
         published: 9090
         protocol: tcp
         mode: host
-    networks:
-      - obs-net
-      - app-net
+    networks: [obs-net]
     deploy:
+      replicas: 1
       placement:
-        constraints:
-          - node.labels.obs == true
+        constraints: [node.labels.obs == true]
       resources:
-        limits:
-          memory: 1024M
-        reservations:
-          memory: 256M
+        limits: { memory: 1G }
+      restart_policy: { condition: any }
 
-  # Alertmanager service pinned to worker-02
   alertmanager:
     image: prom/alertmanager:v0.27.0
     command:
-      - '--config.file=/etc/alertmanager/alertmanager.yml'
-      - '--storage.path=/alertmanager'
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
     configs:
       - source: alertmanager_yml
         target: /etc/alertmanager/alertmanager.yml
     volumes:
-      - alert_data:/alertmanager
+      - alertmanager_data:/alertmanager
     ports:
       - target: 9093
         published: 9093
         protocol: tcp
         mode: host
-    networks:
-      - obs-net
+    networks: [obs-net]
     deploy:
+      replicas: 1
       placement:
-        constraints:
-          - node.labels.obs == true
+        constraints: [node.labels.obs == true]
       resources:
-        limits:
-          memory: 256M
+        limits: { memory: 256M }
+      restart_policy: { condition: any }
 
-  # Global host-level metrics exporter running on all 5 Swarm nodes
   node-exporter:
-    image: prom/node-exporter:v1.8.1
+    image: prom/node-exporter:v1.8.2
     command:
-      - '--path.rootfs=/host'
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)
     volumes:
-      - /:/host:ro,rslave
-    networks:
-      - obs-net
-    deploy:
-      mode: global
-      resources:
-        limits:
-          memory: 128M
-
-  # Global container resource metrics exporter running on all 5 Swarm nodes
-  cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
-    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
       - /:/rootfs:ro
-      - /var/run:/var/run:ro
-      - /sys:/sys:ro
-      - /var/lib/docker/:/var/lib/docker:ro
-    networks:
-      - obs-net
+    ports:
+      - target: 9100
+        published: 9100
+        protocol: tcp
+        mode: host
+    networks: [obs-net]
     deploy:
-      mode: global
+      mode: global               # one task on each of the 5 nodes
       resources:
-        limits:
-          memory: 256M
+        limits: { memory: 128M }
+      restart_policy: { condition: any }
+
+# Swarm configs cannot be changed once created. The name contains a hash of
+# the file, so editing a file gives a new config name and Swarm restarts
+# the service with the new content.
+configs:
+  prometheus_yml:
+    name: obs_prometheus_${PROM_CFG}
+    file: ${CONFIG_DIR}/prometheus.yml
+  alerts_yml:
+    name: obs_alerts_${ALERTS_CFG}
+    file: ${CONFIG_DIR}/alerts.yml
+  alertmanager_yml:
+    name: obs_alertmanager_${AM_CFG}
+    file: ${CONFIG_DIR}/alertmanager.yml
+
+volumes:
+  prometheus_data:
+  alertmanager_data:
+
+# obs-net was created by 03_swarm.sh (overlay, MTU 1200). Every service names
+# it, so Swarm does not create an "obs_default" network with the wrong MTU.
+networks:
+  obs-net:
+    external: true
