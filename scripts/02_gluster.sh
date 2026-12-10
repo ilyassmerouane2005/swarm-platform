@@ -80,7 +80,7 @@ find_brick_disk() {
   fi
 
   local labeled
-  labeled="$(blkid -L gluster-brick1 2>/dev/null | head -n1 || true)"
+  labeled="$(blkid -L gbrick1 2>/dev/null | head -n1 || true)"
   if [ -n "$labeled" ]; then
     echo "$labeled"
     return 0
@@ -121,8 +121,8 @@ else
   disk="$(find_brick_disk)"
   fs="$(blkid -o value -s TYPE "$disk" 2>/dev/null || true)"
   if [ -z "$fs" ]; then
-    say "formatting $disk as XFS (512-byte inodes, label gluster-brick1)"
-    mkfs.xfs -i size=512 -L gluster-brick1 "$disk" > /dev/null
+    say "formatting $disk as XFS (512-byte inodes, label gbrick1)"
+    mkfs.xfs -i size=512 -L gbrick1 "$disk" > /dev/null
   elif [ "$fs" = "xfs" ]; then
     say "$disk is already formatted as XFS"
   else
