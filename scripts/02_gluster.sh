@@ -209,7 +209,7 @@ fi
 # 5) Wait until all 3 bricks report Online: Y
 online=0
 for _ in $(seq 1 10); do
-  online="$(gluster volume status "$VOL_NAME" detail 2>/dev/null | grep -cE '^Online[[:space:]]*:[[:space:]]*Y$' || true)"
+  online="$(gluster volume status "$VOL_NAME" 2>/dev/null | awk '/^Brick/ && $(NF-1) == "Y"' | wc -l)"
   if [ "$online" -eq 3 ]; then break; fi
   sleep 2
 done

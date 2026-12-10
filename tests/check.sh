@@ -497,8 +497,8 @@ check_gluster() {
     bad "auth.allow missing IPs:$missing_ip (current: '${auth_line:-none}')"
   fi
 
-  vstatus="$(run_on manager-01 "sudo -n gluster volume status gv_apps detail" 2>/dev/null)"
-  online="$(grep -cE '^Online[[:space:]]*:[[:space:]]*Y$' <<< "$vstatus")"
+  vstatus="$(run_on manager-01 "sudo -n gluster volume status gv_apps" 2>/dev/null)"
+  online="$(awk '/^Brick/ && $(NF-1) == "Y"' <<< "$vstatus" | wc -l)"
   if [ "${online:-0}" -eq 3 ]; then
     ok "all 3 bricks report Online: Y"
   else
