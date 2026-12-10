@@ -674,10 +674,105 @@ check_cluster() {
 }
 
 # =====================================================================
+# harbor (stage 4)
+# =====================================================================
+check_harbor() {
+  reset_counts
+  echo "harbor check on $(date '+%F %T') from $(hostname)"
+
+  local reg="registry.$DOMAIN" img="registry.$DOMAIN/platform/hello-world:smoke"
+  local out total sick health n pong m pw cfg scan
+
+  section "1. Harbor on manager-01: containers and health"
+  out="$(run_on manager-01 "sudo -n docker ps --filter label=com.docker.compose.project=harbor --format '{{.Names}}|{{.Status}}'" 2>/dev/null)"
+  total="$(grep -c . <<< "$out")"
+  if [ "$total" -ge 8 ]; then
+    ok "manager-01: $total Harbor containers running"
+  else
+    bad "manager-01: only $total Harbor containers running, expected about 10 (run 04_harbor.sh, then: cd /opt/harbor/<version>/harbor && sudo docker compose ps)"
+  fi
+  sick="$(grep -Ei 'unhealthy|restarting' <<< "$out" | cut -d'|' -f1 | tr '\n' ' ')"
+  if [ -z "$sick" ] && [ "$total" -gt 0 ]; then ok "no Harbor container is unhealthy or restarting"
+  elif [ -n "$sick" ]; then bad "unhealthy or restarting Harbor containers: $sick"; fi
+
+  health="$(run_on manager-01 "curl -fsS https://$reg/api/v2.0/health" 2>/dev/null \
+            | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("none -"); sys.exit()
+bad = [c["name"] for c in d.get("components", []) if c.get("status") != "healthy"]
+names = [c["name"] for c in d.get("components", [])]
+print(d.get("status", "none"), ",".join(bad) or "-", "trivy" if "trivy" in names else "notrivy")
+' 2>/dev/null)"
+  read -r st sickc trivy <<< "${health:-none - notrivy}"
+  if [ "$st" = "healthy" ]; then ok "Harbor API reports healthy"
+  else bad "Harbor API status is '${st}' (unhealthy components: ${sickc})"; fi
+  if [ "$trivy" = "trivy" ]; then ok "Trivy scanner is installed"
+  else bad "Trivy scanner is missing (04_harbor.sh runs install.sh --with-trivy)"; fi
+
+  section "2. Every VM trusts the lab CA and reaches https://$reg"
+  for n in $ALL_NODES; do
+    node_ready "$n" || { bad "$n has no real Tailscale IP in nodes.env"; continue; }
+    if ! run_on "$n" "test -s /etc/docker/certs.d/$reg/ca.crt" 2>/dev/null; then
+      bad "$n: /etc/docker/certs.d/$reg/ca.crt missing (Docker will say 'x509: certificate signed by unknown authority')"
+      continue
+    fi
+    pong="$(run_on "$n" "curl -fsS https://$reg/api/v2.0/ping" 2>/dev/null)"
+    if [ "$pong" = "Pong" ]; then ok "$n: CA installed, HTTPS to $reg works"
+    else bad "$n: CA installed but HTTPS to $reg fails (port 443 on manager-01? name in /etc/hosts? CA in system store?)"; fi
+  done
+
+  section "3. Project 'platform': robot pulls work, anonymous pulls are refused"
+  for m in manager-02 manager-03; do
+    if run_on "$m" "sudo -n docker pull -q $img > /dev/null" 2>/dev/null; then
+      ok "$m: pulls $img with the robot account"
+    else
+      bad "$m: cannot pull $img (robot login missing? run 04_harbor.sh)"
+    fi
+  done
+  if run_on worker-01 "sudo -n docker logout $reg > /dev/null 2>&1; sudo -n docker pull -q $img > /dev/null" 2>/dev/null; then
+    wn "worker-01 pulled $img without logging in: is project 'platform' public?"
+  else
+    ok "worker-01 without login is refused (project is private; Swarm passes credentials with --with-registry-auth)"
+  fi
+
+  section "4. Trivy scan of the smoke image"
+  pw="${HARBOR_ADMIN_PASSWORD:-}"
+  if [ -z "$pw" ]; then
+    wn "HARBOR_ADMIN_PASSWORD not in .env on this machine: scan check skipped"
+  else
+    cfg="$WORK/curl.admin"
+    ( umask 077; pw="${pw//\\/\\\\}"; pw="${pw//\"/\\\"}"; printf 'user = "admin:%s"\n' "$pw" > "$cfg" )
+    scan="$(curl -sS -K "$cfg" "https://$reg/api/v2.0/projects/platform/repositories/hello-world/artifacts?with_scan_overview=true" 2>/dev/null \
+            | python3 -I -c '
+import json, sys
+try:
+    arts = json.load(sys.stdin)
+except Exception:
+    print("none"); sys.exit()
+states = []
+for a in arts if isinstance(arts, list) else []:
+    for v in (a.get("scan_overview") or {}).values():
+        states.append(v.get("scan_status", "?"))
+print(" ".join(states) or "none")
+' 2>/dev/null)"
+    rm -f "$cfg"
+    case " $scan " in
+      *" Success "*) ok "Trivy scanned the smoke image (scan on push works)" ;;
+      *" Running "*|*" Pending "*|*" Queued "*) wn "Trivy scan still running ($scan): run this check again in a minute" ;;
+      *) bad "no successful Trivy scan for platform/hello-world (status: ${scan:-none}). Trigger one in the web UI: Projects > platform > hello-world > Scan" ;;
+    esac
+  fi
+
+  summary
+}
+
+# =====================================================================
 # Later stages: add one function per stage here and call it from the case below
 # =====================================================================
 todo() { echo "check '$1' is not written yet (stage $2)"; return 2; }
-check_harbor()  { todo harbor 4; }
 check_metrics() { todo metrics 5; }
 check_coroot()  { todo coroot 5; }
 check_update()  { todo update 6; }
@@ -696,7 +791,8 @@ case "${1:-}" in
              preflight     || rc=1
              check_gluster || rc=1
              check_cluster || rc=1
-             echo; echo "(stages 4-6 checks are not written yet: they are added stage by stage)" ;;
+             check_harbor  || rc=1
+             echo; echo "(stages 5-6 checks are not written yet: they are added stage by stage)" ;;
   *)         usage; rc=2 ;;
 esac
 exit "$rc"
