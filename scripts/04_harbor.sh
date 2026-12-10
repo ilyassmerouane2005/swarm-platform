@@ -175,7 +175,11 @@ tmpl_path, over_path, out_path = sys.argv[1:4]
 def expand(value):
     return re.sub(r"\$\{([A-Z_][A-Z0-9_]*)\}", lambda m: os.environ[m.group(1)], value)
 
-def quote(value):
+def quote(key, value):
+    # Harbor's own shell scripts read hostname and data_volume with grep/awk,
+    # so those must stay unquoted. Passwords are quoted (YAML-safe).
+    if "password" not in key:
+        return value
     return "'" + value.replace("'", "''") + "'"
 
 overrides = []
@@ -196,7 +200,7 @@ for key, value in overrides:
     if len(parts) == 1:
         for i, line in enumerate(lines):
             if re.match(r"^" + re.escape(key) + r":", line):
-                lines[i] = key + ": " + quote(value)
+                lines[i] = key + ": " + quote(key, value)
                 done = True
                 break
     else:
@@ -211,7 +215,7 @@ for key, value in overrides:
                     break
                 m = re.match(r"^(\s+)" + re.escape(sub) + r":", line)
                 if m:
-                    lines[i] = m.group(1) + sub + ": " + quote(value)
+                    lines[i] = m.group(1) + sub + ": " + quote(key, value)
                     done = True
                     break
     if not done:
