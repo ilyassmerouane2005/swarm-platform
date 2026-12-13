@@ -88,6 +88,11 @@ services:
     command:
       - --innodb-use-native-aio=0    # GlusterFS (FUSE) and Linux native AIO do not mix well
       - --innodb-log-file-size=16M   # smaller first write over GlusterFS
+      # Each forced write (fsync) must reach the 3 Gluster bricks through Tailscale:
+      # measured 0.7 s each on the hotspot. Fewer of them, or the first start takes
+      # longer than the health check allows and leaves half-written, corrupt files.
+      - --innodb-flush-log-at-trx-commit=2   # flush the log once per second, not per commit
+      - --innodb-doublewrite=OFF             # one write per page instead of two
     environment:
       MARIADB_DATABASE: tasksapp
       MARIADB_USER: presson
@@ -103,7 +108,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 300s             # first start writes the database files over GlusterFS
+      start_period: 1200s            # first start writes the database files over GlusterFS (7+ min seen)
     stop_grace_period: 60s           # time to close the files cleanly
     networks: [app-net]
     deploy:
