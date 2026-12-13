@@ -159,9 +159,13 @@ log "   Coroot is up: http://$OBS_NODE:8080"
 # ---------- Step 7: coroot-node-agent on every VM ----------
 log "Step 7/8: starting $AGENT_NAME on all 5 VMs (docker run, privileged)"
 ENDPOINT="http://$W2_IP:8080"
-# A label records the settings, so a change (new worker-02 IP...) recreates the container
-SETTINGS="$(printf '%s %s' "$AGENT_IMAGE" "$ENDPOINT" | sha256sum | cut -c1-10)"
+# Limits: without them the agent saturated the 2-CPU VMs (load 19 on manager-02,
+# the managers lost the Raft leader). Half a CPU and 512 MB are enough for it.
+AGENT_LIMITS="--cpus 0.5 --memory 512m"
+# A label records the settings, so a change (new IP, new limits...) recreates the container
+SETTINGS="$(printf '%s %s %s' "$AGENT_IMAGE" "$ENDPOINT" "$AGENT_LIMITS" | sha256sum | cut -c1-10)"
 AGENT_RUN="sudo -n docker run -d --name $AGENT_NAME --restart always \
+  $AGENT_LIMITS \
   --privileged --pid host --network host \
   --label swarm.platform.settings=$SETTINGS \
   -v /sys/kernel/tracing:/sys/kernel/tracing \
