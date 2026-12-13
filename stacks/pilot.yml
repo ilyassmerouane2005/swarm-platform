@@ -1,0 +1,132 @@
+# stacks/pilot.yml - Swarm stack "pilot" (stage 6): the PressOn application.
+#
+# PressOn (github.com/Diraribnsalah/PressOn) is our team's task manager:
+# Vue 3 front end, Node.js/Express API with Socket.IO (live chat), MySQL database.
+# It replaces the small pilot-app/pilot-redis of the design: it is a real
+# application with a real database dependency (web -> api -> db).
+#
+# Deployed by scripts/06_pilot.sh, which builds the images, pushes them to
+# Harbor, creates the secrets and sets the ${...} variables:
+#   REGISTRY                    registry.lab.local
+#   API_TAG, WEB_TAG, DB_TAG    image versions (api: 1.0 or 1.1, for the rolling update)
+#   SITE_URL                    http://<obs node IP>:8000, the address users open
+#   DATA_DIR                    /mnt/gv_apps/pilot/mysql (GlusterFS)
+#   VAPID_PUBLIC_KEY            public half of the web-push key pair (not a secret)
+#   S_DB_PASSWORD ...           names of the Swarm secrets made by 06_pilot.sh
+#
+# Services:
+#   web  1 copy on the obs=true node (manager-03). nginx: serves the Vue app and
+#        forwards /api and /socket.io to the API copies. Port 8000 in host mode,
+#        like Prometheus: the routing mesh ("ingress") has the wrong MTU for Tailscale.
+#   api  2 copies on the workers. Rolling update "start-first": a new copy must
+#        pass its health check before an old one stops.
+#   db   1 copy on a worker. MariaDB with its files on GlusterFS, so it can
+#        start again on the other worker with all its data.
+#
+# Not configured (they need outside accounts): sending e-mails, picture uploads
+# (Cloudinary), AI features (Groq), Google Calendar, payments, PDF export.
+
+services:
+  web:
+    image: ${REGISTRY}/platform/presson-web:${WEB_TAG}
+    ports:
+      - target: 80
+        published: 8000
+        protocol: tcp
+        mode: host
+    networks: [app-net]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.labels.obs == true]
+      update_config: { order: stop-first }   # port 8000 can be used by one copy only
+      resources:
+        limits: { memory: 128M }
+      restart_policy: { condition: any }
+
+  api:
+    image: ${REGISTRY}/platform/presson-api:${API_TAG}
+    init: true             # a small init process passes Swarm's stop signal to Node
+    environment:
+      PORT: "8080"
+      HOST: pilot_db       # PressOn's name for the database server
+      DB_PORT: "3306"
+      DB_NAME: tasksapp
+      DB_USER: presson
+      FRONTEND_URL: ${SITE_URL}
+      CLIENT_URL: ${SITE_URL}
+      EMAIL_FOR_VAPID: "mailto:admin@lab.local"
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY}
+    # Files in /run/secrets/, turned into variables by api-entrypoint.sh
+    secrets:
+      - { source: db_password,       target: DB_PASSWORD }
+      - { source: secret_key,        target: SECRET_KEY }
+      - { source: encryption_key,    target: ENCRYPTION_KEY }
+      - { source: vapid_private_key, target: VAPID_PRIVATE_KEY }
+    networks: [app-net]
+    deploy:
+      replicas: 2
+      placement:
+        constraints: [node.role == worker]
+        preferences:
+          - spread: node.id          # one copy per worker when both are active
+      update_config:
+        parallelism: 1               # one copy at a time
+        delay: 5s
+        order: start-first           # new copy healthy first, then the old one stops
+        failure_action: rollback
+        monitor: 15s
+      rollback_config:
+        parallelism: 1
+        order: start-first
+      resources:
+        limits: { cpus: "1.0", memory: 384M }
+      restart_policy: { condition: any, delay: 5s }
+
+  db:
+    image: ${REGISTRY}/platform/presson-db:${DB_TAG}
+    command:
+      - --innodb-use-native-aio=0    # GlusterFS (FUSE) and Linux native AIO do not mix well
+      - --innodb-log-file-size=16M   # smaller first write over GlusterFS
+    environment:
+      MARIADB_DATABASE: tasksapp
+      MARIADB_USER: presson
+      MARIADB_PASSWORD_FILE: /run/secrets/db_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+    secrets: [db_password, db_root_password]
+    volumes:
+      - type: bind
+        source: ${DATA_DIR}
+        target: /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 300s             # first start writes the database files over GlusterFS
+    stop_grace_period: 60s           # time to close the files cleanly
+    networks: [app-net]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == worker]
+      # Never two copies on the same files: the old copy stops before the new one starts
+      update_config: { order: stop-first }
+      resources:
+        limits: { memory: 512M }
+      restart_policy: { condition: any, delay: 10s }
+
+# Created by 06_pilot.sh from the PILOT_* values in .env (git-ignored).
+# A secret cannot change: a new value gets a new name (with a hash) and the
+# services restart with it.
+secrets:
+  db_password:       { external: true, name: "${S_DB_PASSWORD}" }
+  db_root_password:  { external: true, name: "${S_DB_ROOT_PASSWORD}" }
+  secret_key:        { external: true, name: "${S_SECRET_KEY}" }
+  encryption_key:    { external: true, name: "${S_ENCRYPTION_KEY}" }
+  vapid_private_key: { external: true, name: "${S_VAPID_PRIVATE_KEY}" }
+
+# app-net was created by 03_swarm.sh (overlay, MTU 1200 for Tailscale)
+networks:
+  app-net:
+    external: true
