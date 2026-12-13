@@ -1,0 +1,8 @@
+#!/bin/sh
+# pilot-sql - runs SQL (from stdin) in PressOn's database as the app user.
+# scripts/06_pilot.sh uses it with:  docker exec -i <db container> pilot-sql -N
+# The password is read from the Swarm secret, never typed on a command line.
+set -eu
+MYSQL_PWD="$(cat "$MARIADB_PASSWORD_FILE")"
+export MYSQL_PWD
+exec mariadb --user="$MARIADB_USER" "$MARIADB_DATABASE" "$@"
