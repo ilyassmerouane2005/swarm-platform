@@ -24,7 +24,7 @@ set +e   # a check must keep going after a failure (lib.sh turned errexit on)
 VERBOSE="${VERBOSE:-0}"
 OBS_NODE="${OBS_NODE:-worker-02}"
 OVERLAY_NETS="${OVERLAY_NETS:-app-net obs-net}"
-WORK="$(mktemp -d /tmp/swarm_check.XXXXXX)"
+WORK="$(mktemp -d /tmp/swarm_check.XXXXXX)" || die "cannot create a temp folder in /tmp (disk full? run: df -h / /tmp)"
 
 # ---------- Result helpers ----------
 if [ -t 1 ]; then G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; N=$'\033[0m'; else G=""; R=""; Y=""; N=""; fi
