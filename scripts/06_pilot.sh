@@ -350,8 +350,8 @@ deploy_env=(
 sudo -n env "${deploy_env[@]}" docker stack deploy --detach=true --prune --with-registry-auth -c "$STACK_FILE" "$STACK"
 
 # ---------- Step 7: wait ----------
-log "Step 7/8: waiting for stack '$STACK' (first time: downloads + database creation, up to 15 minutes)"
-wait_stack "$STACK" 900
+log "Step 7/8: waiting for stack '$STACK' (first time: downloads + database creation, up to 30 minutes)"
+wait_stack "$STACK" 1800
 log "   running: $(stack_status "$STACK" | tr '\n' ' ')"
 
 # ---------- Step 8: demo account and end-to-end test ----------
