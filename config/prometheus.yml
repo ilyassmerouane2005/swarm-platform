@@ -1,122 +1,59 @@
-# stacks/observability.yml - Swarm stack "obs" (stage 5): metrics and alerts.
-#
-# Deployed by scripts/05_observability.sh, which sets the ${...} variables:
-#   CONFIG_DIR            absolute path of the repo's config/ folder
-#   PROM_CFG, ALERTS_CFG, AM_CFG   short hash of each config file (see "configs" below)
-#   MANAGER_01_IP ... WORKER_02_IP Tailscale IPs from nodes.env
-#
-# Services:
-#   prometheus     1 copy on the obs=true node (worker-02): collects and stores metrics
-#   alertmanager   1 copy on worker-02: receives alerts from Prometheus
-#   node-exporter  1 copy on EVERY node (mode: global): CPU/RAM/disk of that VM
-#
-# Ports use "mode: host": the port opens directly on the VM running the task,
-# without Swarm's routing mesh (the "ingress" network). The ingress network
-# keeps Docker's default MTU, too big for Tailscale, so we avoid it.
+# config/prometheus.yml - what Prometheus collects (stage 5).
+# Loaded as a Swarm config by stacks/observability.yml.
+# The names manager-01 ... worker-02 are given to the Prometheus container by
+# "extra_hosts" in the stack file (Tailscale IPs from nodes.env).
 
-services:
-  prometheus:
-    image: prom/prometheus:v2.53.5
-    command:
-      - --config.file=/etc/prometheus/prometheus.yml
-      - --storage.tsdb.path=/prometheus
-      - --storage.tsdb.retention.time=7d
-      - --web.enable-lifecycle
-      - --web.enable-remote-write-receiver   # Coroot writes its metrics here
-    configs:
-      - source: prometheus_yml
-        target: /etc/prometheus/prometheus.yml
-      - source: alerts_yml
-        target: /etc/prometheus/alerts.yml
-    volumes:
-      - prometheus_data:/prometheus          # local disk of worker-02, not GlusterFS
-    extra_hosts:                             # lets prometheus.yml use the VM names
-      - "manager-01:${MANAGER_01_IP}"
-      - "manager-02:${MANAGER_02_IP}"
-      - "manager-03:${MANAGER_03_IP}"
-      - "worker-01:${WORKER_01_IP}"
-      - "worker-02:${WORKER_02_IP}"
-    ports:
-      - target: 9090
-        published: 9090
-        protocol: tcp
-        mode: host
-    networks: [obs-net]
-    deploy:
-      replicas: 1
-      placement:
-        constraints: [node.labels.obs == true]
-      resources:
-        limits: { memory: 1G }
-      restart_policy: { condition: any }
+global:
+  scrape_interval: 15s       # read every target every 15 seconds
+  evaluation_interval: 15s   # check the alert rules every 15 seconds
 
-  alertmanager:
-    image: prom/alertmanager:v0.27.0
-    command:
-      - --config.file=/etc/alertmanager/alertmanager.yml
-      - --storage.path=/alertmanager
-    configs:
-      - source: alertmanager_yml
-        target: /etc/alertmanager/alertmanager.yml
-    volumes:
-      - alertmanager_data:/alertmanager
-    ports:
-      - target: 9093
-        published: 9093
-        protocol: tcp
-        mode: host
-    networks: [obs-net]
-    deploy:
-      replicas: 1
-      placement:
-        constraints: [node.labels.obs == true]
-      resources:
-        limits: { memory: 256M }
-      restart_policy: { condition: any }
+rule_files:
+  - /etc/prometheus/alerts.yml
 
-  node-exporter:
-    image: prom/node-exporter:v1.8.2
-    command:
-      - --path.procfs=/host/proc
-      - --path.sysfs=/host/sys
-      - --path.rootfs=/rootfs
-      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)
-    volumes:
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-      - /:/rootfs:ro
-    ports:
-      - target: 9100
-        published: 9100
-        protocol: tcp
-        mode: host
-    networks: [obs-net]
-    deploy:
-      mode: global               # one task on each of the 5 nodes
-      resources:
-        limits: { memory: 128M }
-      restart_policy: { condition: any }
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
-# Swarm configs cannot be changed once created. The name contains a hash of
-# the file, so editing a file gives a new config name and Swarm restarts
-# the service with the new content.
-configs:
-  prometheus_yml:
-    name: obs_prometheus_${PROM_CFG}
-    file: ${CONFIG_DIR}/prometheus.yml
-  alerts_yml:
-    name: obs_alerts_${ALERTS_CFG}
-    file: ${CONFIG_DIR}/alerts.yml
-  alertmanager_yml:
-    name: obs_alertmanager_${AM_CFG}
-    file: ${CONFIG_DIR}/alertmanager.yml
+scrape_configs:
+  # Prometheus watches itself
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
 
-volumes:
-  prometheus_data:
-  alertmanager_data:
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
 
-# obs-net was created by 03_swarm.sh (overlay, MTU 1200). Every service names
-# it, so Swarm does not create an "obs_default" network with the wrong MTU.
-networks:
-  obs-net:
-    external: true
+  # Machine metrics (CPU, RAM, disk, network) from node-exporter on every VM
+  - job_name: node
+    static_configs:
+      - targets:
+          - manager-01:9100
+          - manager-02:9100
+          - manager-03:9100
+          - worker-01:9100
+          - worker-02:9100
+    relabel_configs:
+      - source_labels: [__address__]   # "manager-01:9100" -> instance="manager-01"
+        regex: '([^:]+):\d+'
+        target_label: instance
+        replacement: '$1'
+
+  # Docker Engine metrics (containers, Swarm) from dockerd itself, port 9323
+  # (enabled by 01_prepare.sh in /etc/docker/daemon.json)
+  - job_name: docker
+    static_configs:
+      - targets:
+          - manager-01:9323
+          - manager-02:9323
+          - manager-03:9323
+          - worker-01:9323
+          - worker-02:9323
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: '([^:]+):\d+'
+        target_label: instance
+        replacement: '$1'
+
+  # Stage 6 adds the pilot app here (its /metrics endpoint).
