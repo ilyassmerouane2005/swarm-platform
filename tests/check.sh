@@ -8,7 +8,7 @@
 #   bash tests/check.sh harbor                stage 4: Harbor registry, CA trust, robot pulls
 #   bash tests/check.sh metrics               stage 5: Prometheus targets, alert rules, Alertmanager
 #   bash tests/check.sh coroot                stage 5: Coroot stack + node-agent on every VM
-#   bash tests/check.sh update                stage 6 (not written yet)
+#   bash tests/check.sh update                stage 6: PressOn end to end, scale, rolling update with 0 failed requests
 #   bash tests/check.sh all
 #
 #   VERBOSE=1 bash tests/check.sh preflight   show every pair / port, not just problems
@@ -780,12 +780,12 @@ stack_services() {
   run_on manager-01 "sudo -n docker service ls --filter label=com.docker.stack.namespace=$1 --format '{{.Name}} {{.Replicas}}'" 2>/dev/null
 }
 
-# PASS/FAIL for each expected service of a stack: check_services STACK "svc:desired ..."
+# PASS/FAIL for each expected service of a stack: check_services STACK "svc:desired ..." [SCRIPT]
 check_services() {
-  local stack="$1" want="$2" lines item svc des got
+  local stack="$1" want="$2" script="${3:-05_observability.sh}" lines item svc des got
   lines="$(stack_services "$stack")"
   if [ -z "$lines" ]; then
-    bad "stack '$stack' is not deployed (run 05_observability.sh)"
+    bad "stack '$stack' is not deployed (run $script)"
     return
   fi
   for item in $want; do
@@ -904,8 +904,105 @@ check_coroot() {
   summary
 }
 
-todo() { echo "check '$1' is not written yet (stage $2)"; return 2; }
-check_update()  { todo update 6; }
+# =====================================================================
+# update (stage 6): PressOn end to end, scale, rolling update under load
+# =====================================================================
+PILOT_STACK="pilot"
+
+# update_probe URL CURL_CONFIG OUT: one GET every 0.2 s until $WORK/probe.stop exists.
+# Writes "HTTP_CODE SECONDS" per request in OUT (000 = no answer).
+update_probe() {
+  while [ ! -e "$WORK/probe.stop" ]; do
+    curl -s -m 10 -o /dev/null -w '%{http_code} %{time_total}\n' -K "$2" "$1" >> "$3" 2>/dev/null
+    sleep 0.2
+  done
+}
+
+check_update() {
+  reset_counts
+  echo "update check on $(date '+%F %T') from $(hostname)"
+  local ip site repo email token code where out img cur next state pid t0 t1 total failed slow
+  ip="$(node_ip "$OBS_NODE")"
+  site="http://$ip:8000"
+  repo="registry.$DOMAIN/platform/presson-api"
+  email="${PILOT_DEMO_EMAIL:-demo@lab.local}"
+
+  section "1. Swarm stack '$PILOT_STACK'"
+  check_services "$PILOT_STACK" "web:1 api:2 db:1" 06_pilot.sh
+  where="$(run_on manager-01 "sudo -n docker service ps ${PILOT_STACK}_web ${PILOT_STACK}_api ${PILOT_STACK}_db --filter desired-state=running --format '{{.Name}}@{{.Node}}'" 2>/dev/null \
+           | sed 's/\.[0-9]*@/@/' | sort | uniq -c | awk '{ printf "%s x%s  ", $2, $1 }')"
+  info "running on: ${where:-unknown}"
+
+  section "2. PressOn through nginx on $OBS_NODE:8000"
+  if curl -fsS -m 8 "$site/" 2>/dev/null | grep -qE 'id="?app"?'; then ok "the site answers: $site"
+  else bad "the site does not answer on $site (sudo docker service logs ${PILOT_STACK}_web)"; fi
+
+  if [ -z "${PILOT_DEMO_PASSWORD:-}" ]; then
+    bad "PILOT_DEMO_PASSWORD is not in .env (run scripts/06_pilot.sh first)"
+    summary; return
+  fi
+  token="$(E="$email" P="$PILOT_DEMO_PASSWORD" python3 -I -c 'import json, os; print(json.dumps({"email": os.environ["E"], "password": os.environ["P"]}))' \
+           | curl -s -m 15 -H 'Content-Type: application/json' --data-binary @- "$site/api/auth/login" 2>/dev/null \
+           | python3 -I -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("token", ""))
+except Exception:
+    pass' 2>/dev/null)"
+  if [ -n "$token" ]; then ok "demo account $email logs in (nginx -> api -> database)"
+  else bad "login of $email failed (logs: sudo docker service logs ${PILOT_STACK}_api)"; summary; return; fi
+  ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$token" > "$WORK/curl.auth" )
+  code="$(curl -s -m 10 -o /dev/null -w '%{http_code}' -K "$WORK/curl.auth" "$site/api/users/profile" 2>/dev/null)"
+  if [ "$code" = "200" ]; then ok "GET /api/users/profile answers 200 (the request used in part 4)"
+  else bad "GET /api/users/profile answers HTTP ${code:-none} (expected 200)"; summary; return; fi
+
+  section "3. Scale the API to 3 copies, then back to 2"
+  if run_on manager-01 "timeout 180 sudo -n docker service scale --detach=false ${PILOT_STACK}_api=3 > /dev/null 2>&1"; then
+    out="$(stack_services "$PILOT_STACK" | awk -v s="${PILOT_STACK}_api" '$1 == s { print $2 }')"
+    if [ "$out" = "3/3" ]; then ok "scaled to 3 copies (3/3 running)"
+    else bad "after scaling, ${PILOT_STACK}_api is ${out:-unknown} (expected 3/3)"; fi
+  else
+    bad "docker service scale ${PILOT_STACK}_api=3 did not finish within 3 minutes"
+  fi
+  if run_on manager-01 "timeout 180 sudo -n docker service scale --detach=false ${PILOT_STACK}_api=2 > /dev/null 2>&1"; then
+    ok "back to 2 copies"
+  else
+    bad "could not scale back to 2 copies"
+  fi
+
+  section "4. Rolling update of ${PILOT_STACK}_api while requests run"
+  img="$(run_on manager-01 "sudo -n docker service inspect ${PILOT_STACK}_api --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}'" 2>/dev/null)"
+  img="${img%%@*}"; cur="${img##*:}"
+  if [ "$cur" = "1.0" ]; then next="1.1"; else next="1.0"; fi
+  info "version $cur -> $next, one copy at a time, new copy healthy before the old one stops"
+  rm -f "$WORK/probe.stop"; : > "$WORK/probe.out"
+  update_probe "$site/api/users/profile" "$WORK/curl.auth" "$WORK/probe.out" &
+  pid=$!
+  sleep 3
+  t0=$(date +%s)
+  run_on manager-01 "timeout 300 sudo -n docker service update --detach=false --quiet --with-registry-auth --image $repo:$next ${PILOT_STACK}_api > /dev/null 2>&1"
+  t1=$(date +%s)
+  sleep 5
+  touch "$WORK/probe.stop"; wait "$pid" 2>/dev/null
+
+  total="$(wc -l < "$WORK/probe.out")"
+  failed="$(awk '$1 != "200"' "$WORK/probe.out" | wc -l)"
+  slow="$(awk 'BEGIN { m = 0 } $2 > m { m = $2 } END { printf "%.2f", m }' "$WORK/probe.out")"
+  state="$(run_on manager-01 "sudo -n docker service inspect ${PILOT_STACK}_api --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}} {{.Spec.TaskTemplate.ContainerSpec.Image}}'" 2>/dev/null)"
+  img="${state#* }"; img="${img%%@*}"; state="${state%% *}"
+  if [ "$state" = "completed" ] && [ "${img##*:}" = "$next" ]; then ok "update to $next completed in $((t1 - t0)) s"
+  else bad "update not completed (state '${state:-none}', image ${img##*/}). Look at: sudo docker service ps ${PILOT_STACK}_api"; fi
+  if [ "$total" -lt 10 ]; then
+    bad "the probe sent only $total requests"
+  elif [ "$failed" -eq 0 ]; then
+    ok "$total requests during the update, 0 failed (slowest: $slow s)"
+  else
+    bad "$failed of $total requests failed during the update. Codes: $(awk '$1 != "200" { print $1 }' "$WORK/probe.out" | sort | uniq -c | awk '{ printf "%s x%s  ", $2, $1 }')"
+  fi
+  info "for the report: failed_requests=$failed total_requests=$total update_time=$((t1 - t0))s"
+
+  summary
+}
 
 usage() { echo "usage: bash tests/check.sh preflight [--quick] | gluster | cluster | harbor | metrics | coroot | update | all"; }
 
@@ -924,7 +1021,7 @@ case "${1:-}" in
              check_harbor  || rc=1
              check_metrics || rc=1
              check_coroot  || rc=1
-             echo; echo "(stage 6 check is not written yet)" ;;
+             check_update  || rc=1 ;;
   *)         usage; rc=2 ;;
 esac
 exit "$rc"
