@@ -10,9 +10,14 @@ WORKDIR /app
 ENV NODE_ENV=production PUPPETEER_SKIP_DOWNLOAD=true
 
 # Dependencies first: Docker reuses this layer while package*.json do not change.
+# Weak connection (phone hotspot): the npm cache is kept between builds (--mount),
+# so a failed build does not download everything again. Fewer parallel downloads
+# and more retries: a reset connection made npm stop with exit code 152.
 # The bcrypt test stops the build here if its native module does not load.
 COPY upstream/back_end_taskApp/package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund \
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --omit=dev --no-audit --no-fund --maxsockets=4 --fetch-retries=6 \
+      --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 \
  && node -e "require('bcrypt').hashSync('build-test', 4)"
 
 COPY upstream/back_end_taskApp/ ./

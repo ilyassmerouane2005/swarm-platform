@@ -7,7 +7,10 @@
 FROM node:20-alpine AS build
 WORKDIR /src
 COPY upstream/frontend/package*.json ./
-RUN npm install --no-audit --no-fund
+# Same download settings as api.Dockerfile: npm cache kept between builds, retries
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --no-audit --no-fund --maxsockets=4 --fetch-retries=6 \
+      --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000
 COPY upstream/frontend/ ./
 
 # The upstream code calls its own server on Railway (and localhost:3000 in one
