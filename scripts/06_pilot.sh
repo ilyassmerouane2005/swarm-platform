@@ -14,8 +14,13 @@
 #      (FORCE_BUILD=1 builds again).
 #   3. Settings: creates the missing PILOT_* passwords and keys in .env, then
 #      the Swarm secrets made from them.
-#   4. Storage: mounts /mnt/gv_apps on the active workers if needed and creates
-#      /mnt/gv_apps/pilot/mysql (database files, replicated by GlusterFS).
+#   4. Storage for the database files, chosen by PILOT_DB_STORAGE in .env:
+#      local (default): /var/lib/presson-db on one worker (PILOT_DB_NODE,
+#        default the first active worker). The db always runs there.
+#      gluster: /mnt/gv_apps/pilot/mysql, replicated by GlusterFS: the db can
+#        restart on any worker. Needs fast links between the VMs: through the
+#        Tailscale relay (DERP) a forced write took 0.7 s and MariaDB's first
+#        start did not finish in 20 minutes.
 #   5. Firewall: opens port 8000 on tailscale0 of the obs node.
 #   6. Deploys the Swarm stack "pilot" (stacks/pilot.yml): web, api x2, db.
 #   7. Waits until the 3 services run (first time: image downloads).
@@ -29,7 +34,8 @@
 #                                            PressOn e-mails a code at sign-up and
 #                                            we have no mail server.
 #
-# Optional in .env: BUILD_NODE, PRESSON_REF, PILOT_DEMO_EMAIL, PILOT_API_TAG
+# Optional in .env: BUILD_NODE, PRESSON_REF, PILOT_DEMO_EMAIL, PILOT_API_TAG,
+#   PILOT_DB_STORAGE (local or gluster), PILOT_DB_NODE
 # The script adds to .env: PILOT_DB_PASSWORD, PILOT_DB_ROOT_PASSWORD,
 #   PILOT_SECRET_KEY, PILOT_ENCRYPTION_KEY, PILOT_VAPID_PUBLIC_KEY,
 #   PILOT_VAPID_PRIVATE_KEY, PILOT_DEMO_PASSWORD
@@ -55,7 +61,12 @@ WEB_TAG="1.0"
 DB_TAG="1.0"
 IMAGES="presson-api:1.0 presson-api:1.1 presson-web:$WEB_TAG presson-db:$DB_TAG"
 DEMO_EMAIL="${PILOT_DEMO_EMAIL:-demo@lab.local}"
-DATA_DIR="/mnt/gv_apps/pilot/mysql"
+DB_STORAGE="${PILOT_DB_STORAGE:-local}"
+case "$DB_STORAGE" in
+  local)   DATA_DIR="/var/lib/presson-db" ;;
+  gluster) DATA_DIR="/mnt/gv_apps/pilot/mysql" ;;
+  *) echo "[ERROR] PILOT_DB_STORAGE must be 'local' or 'gluster', not '$DB_STORAGE'" >&2; exit 1 ;;
+esac
 WEB_PORT=8000
 B="/tmp/swarm_pilot_build"       # build folder on BUILD_NODE
 
@@ -307,19 +318,39 @@ S_ENCRYPTION_KEY="$(make_secret encryption_key "$PILOT_ENCRYPTION_KEY")"
 S_VAPID_PRIVATE_KEY="$(make_secret vapid_private_key "$PILOT_VAPID_PRIVATE_KEY")"
 log "   OK: 5 secrets ready"
 
-# ---------- Step 4: GlusterFS folder ----------
-log "Step 4/8: database folder on GlusterFS ($DATA_DIR)"
-first=""
-for n in $WORKERS; do
-  if run_on "$n" "mountpoint -q /mnt/gv_apps || sudo -n mount /mnt/gv_apps; mountpoint -q /mnt/gv_apps"; then
-    log "   $n: /mnt/gv_apps is mounted"
-    [ -n "$first" ] || first="$n"
-  else
-    die "$n: /mnt/gv_apps is not mounted and 'sudo mount /mnt/gv_apps' failed (check: sudo gluster volume status gv_apps on manager-01)"
-  fi
+# ---------- Step 4: database folder ----------
+# The db service runs only on nodes with the label pilot_db=true (stacks/pilot.yml)
+log "Step 4/8: database folder ($DB_STORAGE: $DATA_DIR)"
+if [ "$DB_STORAGE" = "local" ]; then
+  DB_NODE="${PILOT_DB_NODE:-${WORKERS%% *}}"
+  case " $WORKERS " in
+    *" $DB_NODE "*) ;;
+    *) die "PILOT_DB_NODE=$DB_NODE is not an active worker (active: $WORKERS)" ;;
+  esac
+  run_on "$DB_NODE" "sudo -n mkdir -p $DATA_DIR" || die "could not create $DATA_DIR on $DB_NODE"
+  DB_NODES="$DB_NODE"
+  log "   OK: $DATA_DIR on $DB_NODE's own disk (the db always runs on $DB_NODE)"
+else
+  first=""
+  for n in $WORKERS; do
+    if run_on "$n" "mountpoint -q /mnt/gv_apps || sudo -n mount /mnt/gv_apps; mountpoint -q /mnt/gv_apps"; then
+      log "   $n: /mnt/gv_apps is mounted"
+      [ -n "$first" ] || first="$n"
+    else
+      die "$n: /mnt/gv_apps is not mounted and 'sudo mount /mnt/gv_apps' failed (check: sudo gluster volume status gv_apps on manager-01)"
+    fi
+  done
+  run_on "$first" "sudo -n mkdir -p $DATA_DIR" || die "could not create $DATA_DIR on $first"
+  DB_NODES="$WORKERS"
+  log "   OK: $DATA_DIR exists (the same folder on every worker)"
+fi
+for n in $(nodes_by_role worker); do
+  case " $DB_NODES " in
+    *" $n "*) sudo -n docker node update --label-add pilot_db=true "$n" > /dev/null ;;
+    *) sudo -n docker node update --label-rm pilot_db "$n" > /dev/null 2>&1 || true ;;
+  esac
 done
-run_on "$first" "sudo -n mkdir -p $DATA_DIR" || die "could not create $DATA_DIR on $first"
-log "   OK: $DATA_DIR exists (the same folder on every worker)"
+log "   label pilot_db=true on: $DB_NODES"
 
 # ---------- Step 5: firewall ----------
 log "Step 5/8: opening port $WEB_PORT on $OBS_NODE (tailscale0)"
