@@ -10,7 +10,8 @@
 #   REGISTRY                    registry.lab.local
 #   API_TAG, WEB_TAG, DB_TAG    image versions (api: 1.0 or 1.1, for the rolling update)
 #   SITE_URL                    http://<obs node IP>:8000, the address users open
-#   DATA_DIR                    /mnt/gv_apps/pilot/mysql (GlusterFS)
+#   DATA_DIR                    database folder: /var/lib/presson-db (local, default)
+#                               or /mnt/gv_apps/pilot/mysql (GlusterFS)
 #   VAPID_PUBLIC_KEY            public half of the web-push key pair (not a secret)
 #   S_DB_PASSWORD ...           names of the Swarm secrets made by 06_pilot.sh
 #
@@ -20,8 +21,10 @@
 #        like Prometheus: the routing mesh ("ingress") has the wrong MTU for Tailscale.
 #   api  2 copies on the workers. Rolling update "start-first": a new copy must
 #        pass its health check before an old one stops.
-#   db   1 copy on a worker. MariaDB with its files on GlusterFS, so it can
-#        start again on the other worker with all its data.
+#   db   1 copy of MariaDB. Default: its files on one worker's own disk, and it
+#        always runs there. With PILOT_DB_STORAGE=gluster: files on GlusterFS,
+#        so it can start again on another worker with all its data (needs fast
+#        links between the VMs, not the Tailscale relay).
 #
 # Not configured (they need outside accounts): sending e-mails, picture uploads
 # (Cloudinary), AI features (Groq), Google Calendar, payments, PDF export.
@@ -100,6 +103,8 @@ services:
       MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
     secrets: [db_password, db_root_password]
     volumes:
+      # DATA_DIR from 06_pilot.sh: a local folder on one worker (default) or the
+      # GlusterFS folder /mnt/gv_apps/pilot/mysql (PILOT_DB_STORAGE=gluster)
       - type: bind
         source: ${DATA_DIR}
         target: /var/lib/mysql
@@ -114,7 +119,8 @@ services:
     deploy:
       replicas: 1
       placement:
-        constraints: [node.role == worker]
+        # pilot_db=true: set by 06_pilot.sh on the worker(s) that have DATA_DIR
+        constraints: [node.role == worker, node.labels.pilot_db == true]
       # Never two copies on the same files: the old copy stops before the new one starts
       update_config: { order: stop-first }
       resources:
