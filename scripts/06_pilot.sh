@@ -224,12 +224,19 @@ else
   tar -C "$APP_DIR" -cf - . | run_on "$BUILD_NODE" "tar -xf - -C $B/platform" \
     || die "could not copy apps/presson to $BUILD_NODE"
 
-  build() {   # build IMAGE DOCKERFILE VERSION
-    local img="$REGISTRY/$PROJECT/$1:$3" logf="$B/build-$1-$3.log"
-    log "   building $1:$3"
-    run_on "$BUILD_NODE" "cd $B && sudo -n docker build --progress=plain -f platform/$2 \
-      --build-arg APP_VERSION=$3 -t $img . > $logf 2>&1 || { tail -n 30 $logf; exit 1; }" \
-      || die "build of $1:$3 failed (full log on $BUILD_NODE: $logf)"
+  # build IMAGE DOCKERFILE VERSION. Up to 3 tries: npm downloads can fail on a weak
+  # connection, and the npm cache keeps what the failed try already downloaded.
+  build() {
+    local img="$REGISTRY/$PROJECT/$1:$3" logf="$B/build-$1-$3.log" try
+    for try in 1 2 3; do
+      log "   building $1:$3 (try $try of 3, log on $BUILD_NODE: $logf)"
+      if run_on "$BUILD_NODE" "cd $B && sudo -n docker build --progress=plain -f platform/$2 \
+        --build-arg APP_VERSION=$3 -t $img . > $logf 2>&1 || { tail -n 15 $logf; exit 1; }"; then
+        return 0
+      fi
+      warn "build of $1:$3 failed (try $try of 3)"
+    done
+    die "build of $1:$3 failed 3 times (full log on $BUILD_NODE: $logf)"
   }
   build presson-api api.Dockerfile 1.0
   build presson-api api.Dockerfile 1.1
