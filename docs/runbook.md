@@ -164,6 +164,8 @@ sudo tar -C /mnt/restore -xzf gluster.tar.gz
 - Check the VM runs and Tailscale is up (`tailscale status` inside it). WSL2: the distro must be open.
 - After it is back, its tasks do not move back by themselves: `sudo docker service update --force <service>` (rolling).
 - worker-02 after a boot: `sudo mount -a` (GlusterFS).
+- After a node restarts, run `sudo docker restart coroot-node-agent` on it: the agent can start before
+  the Swarm containers and then never see them (Coroot shows no `api`/`db`; seen on worker-01, WSL2).
 
 ### 6.3 GlusterFS
 

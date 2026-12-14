@@ -113,7 +113,7 @@ database container by 200 ms; a timer on worker-01 removes it even if the test d
 |-------|--------|
 | API median (logged-in request that reads the database) | 0.851 s before, **1.036 s during**, 0.657 s after |
 | Delay removed | yes, 0 netem rules left |
-| Coroot | shows `pilot_db` and the API calling it slower (screenshot: _add_) |
+| Coroot | the dependency `web -> api -> pilot_db:3306` appears on its service map without any instrumentation in PressOn |
 
 A first 180 s run (17:43:44) gave the same slowdown (0.700 -> 1.029 s) but its "after" samples were spoiled
 by a relay outage at 17:46:53 on two laptops; the script now tells the two apart.
@@ -121,6 +121,22 @@ by a relay outage at 17:46:53 on two laptops; the script now tells the two apart
 **H5 confirmed**: `NodeDown` fired in S1 (81 s) and S2 (87 s), `HighCpu` in S4, and the injected latency
 is visible both in the API timings and in Coroot. Coroot ran with 3 of 5 node agents
 (not on manager-01 and worker-02, Student 1's laptop).
+
+**What Coroot found by itself** (21:10-21:20, normal traffic, no test running):
+
+| Application | Latency | Network round trip to its upstream |
+|-------------|---------|------------------------------------|
+| `web` (nginx, manager-03) | **473 ms** (over the 500 ms target for 24 % of requests) | **102 ms** (relay to worker-01) |
+| `api` (Node.js, worker-01) | 249 ms (its own work, database calls included) | - |
+
+So of the time a user waits, about half is PressOn itself and half is the relay. Coroot opened a
+critical **"High latency"** incident on `web` at 21:11:32: the latency error budget (99 % of requests
+under 500 ms) was burning 6.4 times too fast over 6 hours; the failure tests of the day add to it.
+It also listed 14 resolved incidents, one per disturbance of the day.
+
+One trap: after worker-01 restarted (S2), its Coroot agent started before the PressOn containers and
+never saw them, so `api` and `db` were missing from Coroot until `docker restart coroot-node-agent`
+on worker-01 (runbook 6.2).
 
 ### 3.5 S5: restore Harbor on a clean machine (H6, H3)
 
