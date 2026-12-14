@@ -523,7 +523,9 @@ check_gluster() {
   for w in $(nodes_by_role worker); do
     if ! node_ready "$w"; then bad "$w has no real Tailscale IP in nodes.env"; continue; fi
 
-    wfs="$(run_on "$w" "mountpoint -q /mnt/gv_apps && findmnt -no FSTYPE /mnt/gv_apps" 2>/dev/null)"
+    # Open the folder first: with x-systemd.automount it is an 'autofs' placeholder until
+    # first use. findmnt then lists autofs + fuse.glusterfs: the last line is the real mount.
+    wfs="$(run_on "$w" "timeout 20 ls /mnt/gv_apps > /dev/null 2>&1; mountpoint -q /mnt/gv_apps && findmnt -no FSTYPE /mnt/gv_apps | tail -n 1" 2>/dev/null)"
     if [ "$wfs" = "fuse.glusterfs" ]; then
       ok "$w: /mnt/gv_apps mounted (fuse.glusterfs)"
     else
