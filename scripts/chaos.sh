@@ -502,7 +502,7 @@ writer_stats() {
 }
 
 chaos_storage() {
-  local n="${1:-manager-02}" w="${CHAOS_WRITER:-worker-01}" m h t i s cnt failed slow
+  local n="${1:-manager-02}" w="${CHAOS_WRITER:-worker-01}" m h t i s cnt failed slow rc
   case "$n" in
     manager-02|manager-03) ;;
     manager-01) die "not manager-01: the workers mount the volume from it and this script runs there" ;;
@@ -513,7 +513,9 @@ chaos_storage() {
   done
   h="$(heal_count)"
   [ "$h" = "0" ] || die "heal info shows '$h' pending entries: wait for 0 first (sudo gluster volume heal $VOLUME info)"
-  on "$w" "ls /mnt/gv_apps > /dev/null 2>&1; mountpoint -q /mnt/gv_apps" || die "$w has no /mnt/gv_apps mounted"
+  on "$w" "ls /mnt/gv_apps > /dev/null 2>&1; mountpoint -q /mnt/gv_apps"; rc=$?
+  [ "$rc" -eq 255 ] && die "cannot reach $w over SSH right now (Tailscale relay?): try again in a minute"
+  [ "$rc" -eq 0 ] || die "$w has no /mnt/gv_apps mounted"
 
   section "S3 (H2): hard power-off of GlusterFS server $n while $w writes"
   [ "$n" = "$OBS_NODE" ] && warn "$n also runs Prometheus, Coroot and the PressOn web: they are down during the test"
