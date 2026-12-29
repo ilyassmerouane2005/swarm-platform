@@ -50,7 +50,9 @@ groups:
 
       # Disks, including the Gluster bricks (/data/brick1)
       - alert: DiskAlmostFull
-        expr: node_filesystem_avail_bytes{fstype=~"ext4|xfs"} / node_filesystem_size_bytes{fstype=~"ext4|xfs"} < 0.15
+        # "and readonly == 0": skip read-only images (WSL2 mounts its kernel headers
+        # read-only, always 0 bytes free on worker-01)
+        expr: node_filesystem_avail_bytes{fstype=~"ext4|xfs"} / node_filesystem_size_bytes{fstype=~"ext4|xfs"} < 0.15 and node_filesystem_readonly == 0
         for: 5m
         labels:
           severity: warning

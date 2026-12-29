@@ -29,7 +29,9 @@ require_file "$NODES_FILE"
 CONFIG_DIR="$ROOT_DIR/config"
 OBS_STACK_FILE="$ROOT_DIR/stacks/observability.yml"
 COROOT_STACK_FILE="$ROOT_DIR/stacks/coroot.yml"
-OBS_NODE="worker-02"
+# The monitoring node (label obs=true). Default worker-02; set OBS_NODE=worker-01
+# in .env to move Prometheus, Alertmanager and Coroot to another VM.
+OBS_NODE="${OBS_NODE:-worker-02}"
 AGENT_IMAGE="ghcr.io/coroot/coroot-node-agent:latest"
 AGENT_NAME="coroot-node-agent"
 
@@ -95,12 +97,15 @@ for n in $ALL_NODES; do
   rules="sudo -n ufw allow in on tailscale0 to any port 9100 proto tcp > /dev/null && \
          sudo -n ufw allow in on tailscale0 to any port 9323 proto tcp > /dev/null"
   if [ "$n" = "$OBS_NODE" ]; then
-    # 9323 on docker_gwbridge: Prometheus (a container) reading worker-02's own dockerd
+    # 9323 and 9100 on docker_gwbridge: Prometheus (a container) reading worker-02's
+    # own dockerd and own node-exporter. That traffic comes from the container bridge,
+    # not from tailscale0, so the tailscale0 rules do not cover it.
     rules="$rules && \
          sudo -n ufw allow in on tailscale0 to any port 9090 proto tcp > /dev/null && \
          sudo -n ufw allow in on tailscale0 to any port 9093 proto tcp > /dev/null && \
          sudo -n ufw allow in on tailscale0 to any port 8080 proto tcp > /dev/null && \
-         sudo -n ufw allow in on docker_gwbridge to any port 9323 proto tcp > /dev/null"
+         sudo -n ufw allow in on docker_gwbridge to any port 9323 proto tcp > /dev/null && \
+         sudo -n ufw allow in on docker_gwbridge to any port 9100 proto tcp > /dev/null"
   fi
   run_on "$n" "$rules" || die "$n: could not add the firewall rules"
   log "   $n: done"
@@ -154,9 +159,13 @@ log "   Coroot is up: http://$OBS_NODE:8080"
 # ---------- Step 7: coroot-node-agent on every VM ----------
 log "Step 7/8: starting $AGENT_NAME on all 5 VMs (docker run, privileged)"
 ENDPOINT="http://$W2_IP:8080"
-# A label records the settings, so a change (new worker-02 IP...) recreates the container
-SETTINGS="$(printf '%s %s' "$AGENT_IMAGE" "$ENDPOINT" | sha256sum | cut -c1-10)"
+# Limits: without them the agent saturated the 2-CPU VMs (load 19 on manager-02,
+# the managers lost the Raft leader). Half a CPU and 512 MB are enough for it.
+AGENT_LIMITS="--cpus 0.5 --memory 512m"
+# A label records the settings, so a change (new IP, new limits...) recreates the container
+SETTINGS="$(printf '%s %s %s' "$AGENT_IMAGE" "$ENDPOINT" "$AGENT_LIMITS" | sha256sum | cut -c1-10)"
 AGENT_RUN="sudo -n docker run -d --name $AGENT_NAME --restart always \
+  $AGENT_LIMITS \
   --privileged --pid host --network host \
   --label swarm.platform.settings=$SETTINGS \
   -v /sys/kernel/tracing:/sys/kernel/tracing \
